@@ -375,14 +375,70 @@ def _material_sop(parent, mat, name):
     return node
 
 
-def _bundle_material_sop(parent, nodes, name):
-    """Material SOP that assigns each saved material to the prims carrying its saved name."""
+def _grouped_material_sop(parent, nodes, attr, name):
+    """Material SOP that assigns each material to the prims whose string attribute `attr`
+    holds its key. `nodes` = {attribute value: material node}."""
     node = parent.createNode("material", unique_name(parent, name))
     node.parm("num_materials").set(len(nodes))
-    for i, (saved, mat) in enumerate(nodes.items(), start=1):
-        node.parm("group%d" % i).set('@shop_materialpath="%s"' % saved)
+    for i, (value, mat) in enumerate(nodes.items(), start=1):
+        node.parm("group%d" % i).set('@%s="%s"' % (attr, value))
         node.parm("shop_materialpath%d" % i).set(node.relativePathTo(mat))
     return node
+
+
+def _bundle_material_sop(parent, nodes, name):
+    """Material SOP that assigns each saved material to the prims carrying its saved name."""
+    return _grouped_material_sop(parent, nodes, material_bundle.MATERIAL_ATTR, name)
+
+
+USD_MATERIAL_ATTR = "usdmaterialpath"    # USD Import SOP: the prim's bound material
+
+
+def cargo_materials(rec, records_all):
+    """([(usdmaterialpath value, material record)], [material names without a record]) for a
+    Cargo model: the kit's material records its mtl.usd binds. Materials with no texture
+    files have no record."""
+    info = rec.info or {}
+    if rec.source_kind != "cargo" or rec.type != "geometry":
+        return [], []
+    mats = info.get("cargo_materials")
+    if mats is None:            # records cached before the list was kept
+        from . import cargo
+        mats = cargo.model_materials(rec.asset_dir)
+    if not mats:
+        return [], []
+    kit = info.get("cargo_kit")
+    by_name = {(r.info or {}).get("cargo_id"): r for r in records_all or ()
+               if r.type == "material" and r.source_kind == "cargo"
+               and (r.info or {}).get("cargo_kit") == kit}
+    prim = info.get("usd_prim") or "/" + rec.name
+    found, missing = [], []
+    for name, mat in sorted(mats.items()):
+        mrec = by_name.get(mat)
+        if mrec is None:
+            missing.append(mat)
+        else:
+            found.append(("%s/mtl/%s" % (prim, name), mrec))
+    return found, missing
+
+
+def _cargo_material_sop(rec, network, ctx, container, parent, settings, version, opts, cmats):
+    """Build a Cargo model's materials in `container`'s matnet and the Material SOP (in
+    `parent`) that assigns them by usdmaterialpath."""
+    nodes = {}
+    for value, mrec in cmats:
+        nodes[value] = _build_linked_material(mrec, ctx, network, settings, opts,
+                                              container=container)
+    mnode = _grouped_material_sop(parent, nodes, USD_MATERIAL_ATTR, rec.name + "_material")
+    _tag_node(mnode, rec, settings, version)
+    return mnode
+
+
+def _unpack_usd(node):
+    """USD Import SOP: unpack to polygons, so each prim keeps its usdmaterialpath."""
+    for parm, value in (("input_unpack", 1), ("unpack_geomtype", 1)):
+        if node.parm(parm) is not None:
+            node.parm(parm).set(value)
 
 
 def _sop_loader(parent, rec, path, parm_value, name=None):
@@ -555,12 +611,20 @@ def _import_geometry(rec, network, ctx, pos, anchor, settings, version, opts):
         mrec = variants.linked_material(rec, opts["records_all"])
     picked = rec.version(version if version is not None else rec.current) or {}
     bundle = picked.get("materials") if mrec is None else None
+    cmats = []
+    if ctx in ("sop", "obj") and opts.get("renderer"):
+        cmats, cmissing = cargo_materials(rec, opts.get("records_all"))
+        if cmissing and "warnings" in opts:
+            opts["warnings"].append("%s: no textures for material(s) %s; left unassigned."
+                                    % (rec.name, ", ".join(cmissing)))
 
     if ctx == "sop":
         if len(sets) > 1:
             last = _variations_sop(network, rec, sets, settings, version, pos)
         else:
             node = _sop_loader(network, rec, path, value)
+            if cmats:
+                _unpack_usd(node)
             node.setPosition(pos)
             _tag_node(node, rec, settings, version)
             last = _sop_scale(network, node, rec)
@@ -573,6 +637,12 @@ def _import_geometry(rec, network, ctx, pos, anchor, settings, version, opts):
             mnode.setPosition(last.position() + hou.Vector2(0, -1))
             mnode.setInput(0, last)
             _tag_node(mnode, rec, settings, version)
+            return mnode
+        if cmats:
+            mnode = _cargo_material_sop(rec, network, ctx, network, network, settings,
+                                        version, opts, cmats)
+            mnode.setPosition(last.position() + hou.Vector2(0, -1))
+            mnode.setInput(0, last)
             return mnode
         if bundle:
             mnode = _import_bundle(bundle, network, network, rec, settings, version)
@@ -591,6 +661,8 @@ def _import_geometry(rec, network, ctx, pos, anchor, settings, version, opts):
             last = _variations_sop(geo, rec, sets, settings, version, hou.Vector2(0, 0))
         else:
             loader = _sop_loader(geo, rec, path, value)
+            if cmats:
+                _unpack_usd(loader)
             last = _sop_scale(geo, loader, rec)
         last.setDisplayFlag(True)
         last.setRenderFlag(True)
@@ -602,6 +674,13 @@ def _import_geometry(rec, network, ctx, pos, anchor, settings, version, opts):
             mnode.setDisplayFlag(True)
             mnode.setRenderFlag(True)
             _tag_node(mnode, rec, settings, version)
+        elif cmats:
+            mnode = _cargo_material_sop(rec, network, ctx, geo, geo, settings, version, opts,
+                                        cmats)
+            mnode.setPosition(last.position() + hou.Vector2(0, -1))
+            mnode.setInput(0, last)
+            mnode.setDisplayFlag(True)
+            mnode.setRenderFlag(True)
         elif bundle:
             mnode = _import_bundle(bundle, geo, geo, rec, settings, version)
             if mnode is not None:
@@ -886,6 +965,7 @@ def import_records(records, settings, version=None, renderer=None, target=None,
     anchor = _anchor(network) if position is None else None
     pos = position if position is not None else _start_position(editor, network, anchor)
     nodes, warnings = [], []
+    opts["warnings"] = warnings          # importers add soft problems here
     label = records[0].name if len(records) == 1 else "%d assets" % len(records)
     with hou.undos.group("AX Asset Library: import %s" % label):
         for rec in records:

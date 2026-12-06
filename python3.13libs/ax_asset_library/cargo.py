@@ -29,6 +29,9 @@ HDRI_ORDER = (".exr", ".hdr")
 FORMAT_ORDER = ("png", "jpg", "jpeg", "tif", "tiff", "exr")   # same resolution: png first
 DISP_FORMAT_ORDER = ("exr", "tif", "tiff", "png", "jpg", "jpeg")
 _EXTENTS_RE = re.compile(r"extentsHint\s*=\s*\[\s*\(([^)]*)\)\s*,\s*\(([^)]*)\)")
+# mtl.usd of a model: over "<prim>" ( prepend references = @../../Materials/<Mat>/<Mat>.usd@
+_MTL_REF_RE = re.compile(r'over\s+"([^"]+)"\s*\(\s*prepend\s+references\s*=\s*'
+                         r'@\.\./\.\./Materials/([^/@]+)/')
 _MAX_LAYER_READ = 1024 * 1024
 
 
@@ -209,6 +212,24 @@ def _bounds(usd_file):
     return [lo, hi]
 
 
+def model_materials(folder):
+    """{material prim name under <model>/mtl: Cargo material name} from a model's mtl.usd.
+
+    The geometry's material bindings point at /<model>/mtl/<prim>, so a SOP import can
+    assign the kit's material records by the usdmaterialpath attribute."""
+    path = os.path.join(folder, "mtl.usd")
+    try:
+        if os.path.getsize(path) > 4 * _MAX_LAYER_READ:
+            return {}
+        with open(path, "r", encoding="utf-8", errors="replace") as f:
+            text = f.read()
+    except OSError:
+        return {}
+    if not text.startswith("#usda"):
+        return {}
+    return {prim: mat for prim, mat in _MTL_REF_RE.findall(text)}
+
+
 def _kit_variant(textures_dir):
     """The texture_variant on disk for a whole kit (models select it on all materials)."""
     names = []
@@ -261,6 +282,9 @@ def plan(asset):
         bounds = _bounds(usd)
         if bounds:
             info["bounds"] = bounds
+        mats = model_materials(asset.folder)
+        if mats:
+            info["cargo_materials"] = mats
         extra = [f for f in asset.files if f != usd]
         return [("geometry", asset.name, {"usd": usd}, info, extra)]
     if asset.kind == "hdri":

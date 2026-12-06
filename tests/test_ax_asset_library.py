@@ -77,8 +77,16 @@ def make_cargo_library(root):
     write(kit + "Models/KB3D_TST_Set/KB3D_TST_Set.usd",
           '#usda 1.0\n(\n    defaultPrim = "KB3D_TST_Set"\n)\ndef "KB3D_TST_Set"\n{\n'
           '    float3[] extentsHint = [(-1, 0, -2), (1, 3, 2)]\n}\n')
-    for n in ("payload.usd", "geo.usd", "mtl.usd"):
+    for n in ("payload.usd", "geo.usd"):
         write(kit + "Models/KB3D_TST_Set/" + n)
+    write(kit + "Models/KB3D_TST_Set/mtl.usd",
+          '#usda 1.0\nover "KB3D_TST_Set"\n{\n    over "mtl"\n    {\n'
+          '        over "KB3D_TST_Concrete" (\n            prepend references = '
+          '@../../Materials/KB3D_TST_Concrete/KB3D_TST_Concrete.usd@</KB3D_TST_Concrete>\n'
+          '        )\n        {\n        }\n'
+          '        over "KB3D_TST_Base" (\n            prepend references = '
+          '@../../Materials/KB3D_TST_Base/KB3D_TST_Base.usd@</KB3D_TST_Base>\n'
+          '        )\n        {\n        }\n    }\n}\n')
     for ch in ("basecolor", "normal", "roughness", "transweight"):
         write(kit + "Textures/png2k/KB3D_TST_Concrete_%s.png" % ch)
     write(kit + "Textures/exr2k/KB3D_TST_Concrete_height.exr")
@@ -1129,6 +1137,8 @@ class CargoTests(unittest.TestCase):
         self.assertEqual(info["bounds"], [[-1.0, 0.0, -2.0], [1.0, 3.0, 2.0]])
         self.assertEqual(info["usd_variant"], "png2k")
         self.assertNotIn("component_dir", info)
+        self.assertEqual(info["cargo_materials"], {"KB3D_TST_Concrete": "KB3D_TST_Concrete",
+                                                   "KB3D_TST_Base": "KB3D_TST_Base"})
         self.assertEqual(sorted(os.path.basename(f) for f in extra),
                          ["geo.usd", "mtl.usd", "payload.usd"])
 
