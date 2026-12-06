@@ -938,6 +938,9 @@ class AssetLibraryPanel(QtWidgets.QWidget):
                     resolutions.update(variants.resolution_sets(rec.files_for(rec.current)))
             linked = any(rec.type == "geometry" and variants.linked_material(rec, self.records)
                          for rec in recs)
+            # Cargo models bring several materials, built in SOP/OBJ for the picked renderer.
+            linked = linked or (ctx in ("sop", "obj") and any(
+                importers.cargo_materials(rec, self.records)[0] for rec in recs))
             if linked or len(lods) > 1 or atlas:
                 picked = dialogs.import_options(
                     self, sorted(lods), _resolution_order(resolutions),

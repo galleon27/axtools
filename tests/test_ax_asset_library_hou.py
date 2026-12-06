@@ -1067,6 +1067,27 @@ class PanelUITests(unittest.TestCase):
         self.assertEqual(nodes[0].parent(), geo.node("materials"))
 
 
+    def test_cargo_model_in_sop_asks_renderer(self):
+        root = os.path.join(self.tmp.name, "Cargo")
+        write_cargo_kit(root)
+        records, errors = library.scan_roots([(root, "cargo")],
+                                             os.path.join(self.tmp.name, "cargo_cache"),
+                                             use_cache=False)
+        self.assertFalse(errors, errors)
+        self.w.records = records
+        model = next(r for r in records if r.type == "geometry")
+        asked = []
+
+        def import_options(*args, **kwargs):
+            asked.append(1)
+            return "karma", None, None, None
+        geo = hou.node("/obj").createNode("geo", "geo1")
+        with mock.patch.object(self.P.dialogs, "import_options", import_options):
+            nodes = self.w._import_records([model], target=(None, geo))
+        self.assertEqual(asked, [1])
+        self.assertEqual(nodes[0].type().name(), "material")
+        self.assertEqual(len(geo.node("materials").children()), 1)
+
 CARGO_MATERIAL_USD = '''#usda 1.0
 (
     defaultPrim = "KB3D_TST_Concrete"
@@ -1101,6 +1122,7 @@ CARGO_MODEL_USD = '''#usda 1.0
 
 def Xform "KB3D_TST_Set" (
     kind = "component"
+    prepend payload = @./payload.usd@
     variants = {
         string texture_variant = "png4k"
     }
@@ -1117,6 +1139,108 @@ def Xform "KB3D_TST_Set" (
 }
 '''
 
+CARGO_PAYLOAD_USD = '''#usda 1.0
+(
+    defaultPrim = "KB3D_TST_Set"
+)
+
+def Xform "KB3D_TST_Set" (
+    prepend references = [@./mtl.usd@, @./geo.usd@]
+)
+{
+}
+'''
+
+CARGO_GEO_USD = '''#usda 1.0
+(
+    defaultPrim = "KB3D_TST_Set"
+)
+
+def Xform "KB3D_TST_Set"
+{
+    def Scope "geo"
+    {
+        def Mesh "slab" (
+            prepend apiSchemas = ["MaterialBindingAPI"]
+        )
+        {
+            int[] faceVertexCounts = [4]
+            int[] faceVertexIndices = [0, 1, 2, 3]
+            point3f[] points = [(0, 0, 0), (1, 0, 0), (1, 0, 1), (0, 0, 1)]
+            rel material:binding = </KB3D_TST_Set/mtl/KB3D_TST_Concrete>
+        }
+
+        def Mesh "base" (
+            prepend apiSchemas = ["MaterialBindingAPI"]
+        )
+        {
+            int[] faceVertexCounts = [4]
+            int[] faceVertexIndices = [0, 1, 2, 3]
+            point3f[] points = [(0, 1, 0), (1, 1, 0), (1, 1, 1), (0, 1, 1)]
+            rel material:binding = </KB3D_TST_Set/mtl/KB3D_TST_Base>
+        }
+    }
+}
+'''
+
+CARGO_MTL_USD = '''#usda 1.0
+(
+    defaultPrim = "KB3D_TST_Set"
+)
+
+over "KB3D_TST_Set"
+{
+    over "mtl"
+    {
+        over "KB3D_TST_Concrete" (
+            prepend references = @../../Materials/KB3D_TST_Concrete/KB3D_TST_Concrete.usd@</KB3D_TST_Concrete>
+        )
+        {
+        }
+
+        over "KB3D_TST_Base" (
+            prepend references = @../../Materials/KB3D_TST_Base/KB3D_TST_Base.usd@</KB3D_TST_Base>
+        )
+        {
+        }
+    }
+}
+'''
+
+CARGO_BASE_MATERIAL_USD = '''#usda 1.0
+(
+    defaultPrim = "KB3D_TST_Base"
+)
+
+def Material "KB3D_TST_Base"
+{
+}
+'''
+
+
+def write_cargo_kit(root):
+    """A Cargo kit under `root`: one textured material, one without textures and a model
+    bound to both. Returns the textured material's .usd."""
+    kit = os.path.join(root, "KB3D_Test", "7.0.5")
+
+    def write(rel, text):
+        path = os.path.join(kit, rel)
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path, "w") as f:
+            f.write(text)
+        return path
+    mat_usd = write("Materials/KB3D_TST_Concrete/KB3D_TST_Concrete.usd", CARGO_MATERIAL_USD)
+    write("Models/KB3D_TST_Set/KB3D_TST_Set.usd", CARGO_MODEL_USD)
+    write("Models/KB3D_TST_Set/payload.usd", CARGO_PAYLOAD_USD)
+    write("Models/KB3D_TST_Set/geo.usd", CARGO_GEO_USD)
+    write("Models/KB3D_TST_Set/mtl.usd", CARGO_MTL_USD)
+    write("Materials/KB3D_TST_Base/KB3D_TST_Base.usd", CARGO_BASE_MATERIAL_USD)
+    tex = os.path.join(kit, "Textures", "png2k")
+    os.makedirs(tex)
+    for ch in ("basecolor", "normal", "roughness"):
+        write_png(os.path.join(tex, "KB3D_TST_Concrete_%s.png" % ch))
+    return mat_usd
+
 
 @unittest.skipIf(hou is None, "needs hython")
 class CargoImportTests(unittest.TestCase):
@@ -1129,21 +1253,7 @@ class CargoImportTests(unittest.TestCase):
         self.settings = prefs.Prefs(os.path.join(self.tmp.name, "prefs.json"))
         hou.hipFile.clear(suppress_save_prompt=True)
         self.root = os.path.join(self.tmp.name, "Cargo")
-        kit = os.path.join(self.root, "KB3D_Test", "7.0.5")
-
-        def write(rel, text):
-            path = os.path.join(kit, rel)
-            os.makedirs(os.path.dirname(path), exist_ok=True)
-            with open(path, "w") as f:
-                f.write(text)
-            return path
-        self.mat_usd = write("Materials/KB3D_TST_Concrete/KB3D_TST_Concrete.usd",
-                             CARGO_MATERIAL_USD)
-        write("Models/KB3D_TST_Set/KB3D_TST_Set.usd", CARGO_MODEL_USD)
-        tex = os.path.join(kit, "Textures", "png2k")
-        os.makedirs(tex)
-        for ch in ("basecolor", "normal", "roughness"):
-            write_png(os.path.join(tex, "KB3D_TST_Concrete_%s.png" % ch))
+        self.mat_usd = write_cargo_kit(self.root)
         self.settings.set("roots", [{"path": self.root, "kind": "cargo"}], save=False)
         cache = os.path.join(self.tmp.name, "cache")
         os.makedirs(cache)
@@ -1197,3 +1307,44 @@ class CargoImportTests(unittest.TestCase):
         self.assertTrue(sel.isDisplayFlagSet())
         prim = sel.stage().GetPrimAtPath("/assets/KB3D_TST_Set")
         self.assertEqual(prim.GetVariantSet("texture_variant").GetVariantSelection(), "png2k")
+
+    def _check_model_materials(self, net, nodes, warnings):
+        mnode = nodes[0] if nodes[0].type().name() == "material" else \
+            nodes[0].displayNode()
+        self.assertEqual(mnode.type().name(), "material")
+        self.assertEqual(mnode.parm("num_materials").eval(), 1)
+        self.assertEqual(mnode.parm("group1").eval(),
+                         '@usdmaterialpath="/KB3D_TST_Set/mtl/KB3D_TST_Concrete"')
+        matnet = net.node("materials")
+        self.assertIsNotNone(matnet)
+        mat = mnode.node(mnode.parm("shop_materialpath1").eval())
+        self.assertEqual(mat.parent(), matnet)
+        self.assertEqual(len(matnet.children()), 1)
+        loader = mnode.input(0)
+        self.assertEqual(loader.type().name(), "usdimport")
+        self.assertEqual(loader.parm("input_unpack").eval(), 1)
+        geo = mnode.geometry()
+        by_mat = {}
+        for prim in geo.prims():
+            by_mat.setdefault(prim.attribValue("usdmaterialpath"), set()).add(
+                prim.attribValue("shop_materialpath"))
+        self.assertEqual(by_mat["/KB3D_TST_Set/mtl/KB3D_TST_Concrete"], {mat.path()})
+        self.assertEqual(by_mat["/KB3D_TST_Set/mtl/KB3D_TST_Base"], {""})
+        self.assertEqual(len(warnings), 1)
+        self.assertIn("KB3D_TST_Base", warnings[0])
+
+    def test_model_sop_builds_matnet(self):
+        rec = self._rec("geometry")
+        geo = hou.node("/obj").createNode("geo", "cargo_sop")
+        nodes, warnings = importers.import_records([rec], self.settings, renderer="karma",
+                                                   target=(None, geo),
+                                                   records_all=self.records)
+        self._check_model_materials(geo, nodes, warnings)
+
+    def test_model_obj_builds_matnet(self):
+        rec = self._rec("geometry")
+        nodes, warnings = importers.import_records([rec], self.settings, renderer="karma",
+                                                   target=(None, hou.node("/obj")),
+                                                   records_all=self.records)
+        self.assertEqual(nodes[0].type().name(), "geo")
+        self._check_model_materials(nodes[0], nodes, warnings)
