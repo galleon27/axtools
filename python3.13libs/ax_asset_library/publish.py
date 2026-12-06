@@ -274,16 +274,24 @@ def plan_ingest(paths):
     return plan
 
 
+CARGO_COPY_REASON = ("Cargo assets are browsed in place; their USD files point at the kit's "
+                     "Materials and Textures folders.")
+
+
 def plan_from_records(recs, records_all):
     """IngestPlan that copies browsed vendor assets (watch folders, Megascans, GSG) into the
     library, keeping their ids and a geometry record's linked material.
 
     A USD component's whole folder is copied (`tree`), so its sublayers and textures stay
-    relative to each other."""
+    relative to each other. Cargo records are skipped: their USD files point at the kit's
+    Materials and Textures folders, which a copy would leave behind."""
     plan = IngestPlan()
     seen = set()
     for rec in recs:
         if not library.browsed_in_place(rec):
+            continue
+        if rec.source_kind == "cargo":
+            plan.skipped.append((rec.asset_dir, CARGO_COPY_REASON))
             continue
         linked = variants.linked_material(rec, records_all) \
             if rec.type == "geometry" else None
@@ -696,12 +704,13 @@ def linked_material_maps(rec, records):
 
 
 def render_thumbnail(asset_dir, name, geo_file, bounds, settings, key=None, target=None,
-                     maps=None):
+                     maps=None, variant=None):
     """Queue a Karma thumbnail render for a geometry file. Returns True when queued.
 
     Formats husk can't read as a layer (obj, fbx, ply) are converted to bgeo.sc first,
     and bounds are read from the file when the sidecar has none. `maps` ({channel: file})
-    is the material shown on the geometry.
+    is the material shown on the geometry. `variant` (prim path, variant set, variant name)
+    selects a variant of a USD asset (karma.write_stage).
     """
     maps = _thumb_maps(maps)
     workdir = tempfile.mkdtemp(prefix="ax_thumb_")
@@ -719,7 +728,7 @@ def render_thumbnail(asset_dir, name, geo_file, bounds, settings, key=None, targ
             raise hou.OperationFailed("%s has no geometry to render." % name)
         return _queue(asset_dir, name, workdir,
                       lambda st, im, r, sm: karma.write_stage(st, layer, bounds, im, r, sm,
-                                                              maps=maps),
+                                                              maps=maps, variant=variant),
                       settings, key, target)
     except BaseException:
         shutil.rmtree(workdir, ignore_errors=True)
@@ -763,8 +772,12 @@ def render_asset_thumbnail(asset_type, asset_dir, name, files, info, settings, k
                                 order + list(settings.get("geo_format_order")))
         if not fkey:
             raise hou.OperationFailed("%s: geometry file not found." % name)
-        return render_thumbnail(asset_dir, name, files[fkey], (info or {}).get("bounds"),
-                                settings, key, target, maps=material_maps)
+        info = info or {}
+        variant = None
+        if all(info.get(k) for k in ("usd_prim", "usd_variant_set", "usd_variant")):
+            variant = (info["usd_prim"], info["usd_variant_set"], info["usd_variant"])
+        return render_thumbnail(asset_dir, name, files[fkey], info.get("bounds"),
+                                settings, key, target, maps=material_maps, variant=variant)
     if asset_type == "material":
         return render_material_thumbnail(
             asset_dir, name, {k: p for k, p in files.items() if k not in missing}, settings,

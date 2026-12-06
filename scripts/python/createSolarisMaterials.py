@@ -95,7 +95,10 @@ class MaterialBuilder:
             'opacity': self.node.parm('opacity_suffix').eval().split(),
             'normal': self.node.parm('normal_suffix').eval().split(),
             'displacement': self.node.parm('displacement_suffix').eval().split(),
-            'emission': self.node.parm('emission_suffix').eval().split()
+            'emission': self.node.parm('emission_suffix').eval().split(),
+            # Older HDA instances have no translucency parm; fall back to the default suffix.
+            'translucency': (self.node.parm('translucency_suffix').eval().split()
+                             if self.node.parm('translucency_suffix') else ['translucency'])
         }
     
         if self.renderer == "octane":
@@ -109,7 +112,8 @@ class MaterialBuilder:
             self.normal_dict = {k: {"type": "NT_TEX_IMAGE", "port": "normal", "color_space": "NAMED_COLOR_SPACE_OTHER"} for k in parms['normal']}
             self.displacement_dict = {k: {"type": "NT_TEX_FLOATIMAGE", "port": "displacement", "color_space": "NAMED_COLOR_SPACE_OTHER"} for k in parms['displacement']}
             self.emission_dict = {k: {"type": "NT_TEX_IMAGE", "port": "emission", "color_space": "NAMED_COLOR_SPACE_SRGB"} for k in parms['emission']}
-            
+            self.translucency_dict = {k: {"type": "NT_TEX_IMAGE", "port": "transmissionColor", "color_space": "NAMED_COLOR_SPACE_SRGB"} for k in parms['translucency']}
+
         elif self.renderer == "karma":
             self.file_parm = 'file'
             self.basecolor_dict = {k: {"type": "mtlximage", "port": "base_color", "signature": "color3"} for k in parms['albedo']}
@@ -117,10 +121,11 @@ class MaterialBuilder:
             self.specular_dict = {k: {"type": "mtlximage", "port": "specular", "signature": "float"} for k in parms['specular']}
             self.roughness_dict = {k: {"type": "mtlximage", "port": "specular_roughness", "signature": "float"} for k in parms['roughness']}
             self.metallic_dict = {k: {"type": "mtlximage", "port": "metalness", "signature": "float"} for k in parms['metallic']}
-            self.opacity_dict = {k: {"type": "mtlximage", "port": "transmission", "signature": "float"} for k in parms['opacity']}
+            self.opacity_dict = {k: {"type": "mtlximage", "port": "opacity", "signature": "float"} for k in parms['opacity']}
             self.normal_dict = {k: {"type": "mtlximage", "port": "normal", "signature": "vector3"} for k in parms['normal']}
             self.displacement_dict = {k: {"type": "mtlximage", "port": "displacement", "signature": "float"} for k in parms['displacement']}
             self.emission_dict = {k: {"type": "mtlximage", "port": "emission", "signature": "color3"} for k in parms['emission']}
+            self.translucency_dict = {k: {"type": "mtlximage", "port": "transmission_color", "signature": "color3"} for k in parms['translucency']}
 
         elif self.renderer == "redshift":
             self.file_parm = 'tex0'
@@ -133,6 +138,7 @@ class MaterialBuilder:
             self.normal_dict = {k: {"type": "redshift::TextureSampler", "port": "BumpMap", "color_space": "Raw"} for k in parms['normal']}
             self.displacement_dict = {k: {"type": "redshift::TextureSampler", "port": "Displacement", "color_space": "Raw"} for k in parms['displacement']}
             self.emission_dict = {k: {"type": "redshift::TextureSampler", "port": "emission_luminance", "color_space": "sRGB"} for k in parms['emission']}
+            self.translucency_dict = {k: {"type": "redshift::TextureSampler", "port": "transmission_color", "color_space": "sRGB"} for k in parms['translucency']}
 
     def get_material_names(self):
         """Scans the directory and returns a list of unique material base names."""
@@ -141,7 +147,8 @@ class MaterialBuilder:
         all_suffixes = []
         for d in [self.basecolor_dict, self.ao_dict, self.specular_dict, 
                 self.roughness_dict, self.metallic_dict, self.opacity_dict, 
-                self.normal_dict, self.displacement_dict, self.emission_dict]:
+                self.normal_dict, self.displacement_dict, self.emission_dict,
+                self.translucency_dict]:
             all_suffixes.extend(list(d.keys()))
             
         # Compile a single regex to match any of the suffixes
@@ -377,6 +384,22 @@ class MaterialBuilder:
             
         return made_change
 
+    def setup_translucency(self, material, materialNode, name):
+        """Wires the translucency map into transmission colour, then sets transmission weight
+        to 0.5 and thin walled on when the map is new or changed (so later edits survive)."""
+        changed = self.create_texture_node(self.translucency_dict, material, materialNode, name, 'translucencydir')
+        if changed:
+            weight, thin = {
+                "octane": ("transmission", "thinWall"),
+                "karma": ("transmission", "thin_walled"),
+                "redshift": ("transmission_weight", "geometry_thin_walled"),
+            }[self.renderer]
+            for parm_name, value in ((weight, 0.5), (thin, 1)):
+                parm = materialNode.parm(parm_name)
+                if parm:
+                    parm.set(value)
+        return changed
+
     def build(self):
         """The main execution method that orchestrates the material creation and updates."""
         material_names = sorted(self.get_material_names())
@@ -429,6 +452,7 @@ class MaterialBuilder:
             changes.append(self.create_texture_node(self.specular_dict, material, materialNode, name, 'speculardir'))
             changes.append(self.create_texture_node(self.metallic_dict, material, materialNode, name, 'metallicdir'))
             changes.append(self.create_texture_node(self.opacity_dict, material, materialNode, name, 'opacitydir'))
+            changes.append(self.setup_translucency(material, materialNode, name))
 
             if self.renderer == "karma":
                 changes.append(self.create_texture_node(self.normal_dict, material, materialNode, name, 'normaldir', secondary_node_type='mtlxnormalmap', secondary_input='in'))

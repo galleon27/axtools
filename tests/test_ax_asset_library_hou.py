@@ -136,6 +136,19 @@ class ImportContextTests(unittest.TestCase):
             self.assertFalse(warnings)
             self.assertEqual(nodes[0].type().name(), "rs_usd_material_builder")
 
+    def test_ao_and_translucency_wired(self):
+        maps = {c: os.path.join(self.tmp.name, c + ".png")
+                for c in ("basecolor", "ao", "translucency")}
+        mat = materials.build(hou.node("/stage").createNode("materiallibrary"), "ax_tr",
+                              maps, "karma", lop=True)
+        surf = next(c for c in mat.children() if c.type().name() == "mtlxstandard_surface")
+        self.assertEqual(surf.parm("transmission").eval(), 0.5)
+        self.assertEqual(surf.parm("thin_walled").eval(), 1)
+        self.assertEqual(mat.node("translucency"), surf.input(surf.inputIndex("transmission_color")))
+        mult = surf.input(surf.inputIndex("base_color"))
+        self.assertEqual(mult.type().name(), "mtlxmultiply")
+        self.assertEqual({n.name() for n in mult.inputs()}, {"basecolor", "ao"})
+
     def test_other_context_goes_to_mat(self):
         nodes, warnings = self._import_material(hou.node("/out"))
         self.assertFalse(warnings)
@@ -217,6 +230,17 @@ def report_info(plan):
     for item in plan.items:
         out.update(item.info)
     return out
+
+
+class NodeCommentTests(unittest.TestCase):
+    def test_node_comment(self):
+        browsed = library.AssetRecord(name="Rock", type="geometry", source_kind="megascans",
+                                      id="megascans:abc:geometry")
+        lib = library.AssetRecord(name="Rock", type="geometry", source_kind="library", id="x")
+        self.assertEqual(importers.node_comment(browsed, 2), "")
+        self.assertEqual(importers.node_comment(browsed, 2, "Var2"), "")
+        self.assertEqual(importers.node_comment(lib, 2), "Rock v002")
+        self.assertEqual(importers.node_comment(lib, 2, "Var2"), "Rock Var2 (v002)")
 
 
 class ImportFeatureTests(unittest.TestCase):
@@ -1041,3 +1065,135 @@ class PanelUITests(unittest.TestCase):
         self.assertEqual(asked, [1])
         self.assertEqual(len(nodes), 1)
         self.assertEqual(nodes[0].parent(), geo.node("materials"))
+
+
+CARGO_MATERIAL_USD = '''#usda 1.0
+(
+    defaultPrim = "KB3D_TST_Concrete"
+    metersPerUnit = 1
+    upAxis = "Y"
+)
+
+def Material "KB3D_TST_Concrete" (
+    variants = {
+        string texture_variant = "png4k"
+    }
+    prepend variantSets = "texture_variant"
+)
+{
+    variantSet "texture_variant" = {
+        "png2k" {
+            custom string ax_res = "2k"
+        }
+        "png4k" {
+            custom string ax_res = "4k"
+        }
+    }
+}
+'''
+
+CARGO_MODEL_USD = '''#usda 1.0
+(
+    defaultPrim = "KB3D_TST_Set"
+    metersPerUnit = 1
+    upAxis = "Y"
+)
+
+def Xform "KB3D_TST_Set" (
+    kind = "component"
+    variants = {
+        string texture_variant = "png4k"
+    }
+    prepend variantSets = "texture_variant"
+)
+{
+    float3[] extentsHint = [(-1, 0, -2), (1, 3, 2)]
+    variantSet "texture_variant" = {
+        "png2k" {
+        }
+        "png4k" {
+        }
+    }
+}
+'''
+
+
+@unittest.skipIf(hou is None, "needs hython")
+class CargoImportTests(unittest.TestCase):
+    """Kitbash3D Cargo: Karma materials in LOPs reference the Cargo USD, models reference
+    their component, and both select the texture variant on disk."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.settings = prefs.Prefs(os.path.join(self.tmp.name, "prefs.json"))
+        hou.hipFile.clear(suppress_save_prompt=True)
+        self.root = os.path.join(self.tmp.name, "Cargo")
+        kit = os.path.join(self.root, "KB3D_Test", "7.0.5")
+
+        def write(rel, text):
+            path = os.path.join(kit, rel)
+            os.makedirs(os.path.dirname(path), exist_ok=True)
+            with open(path, "w") as f:
+                f.write(text)
+            return path
+        self.mat_usd = write("Materials/KB3D_TST_Concrete/KB3D_TST_Concrete.usd",
+                             CARGO_MATERIAL_USD)
+        write("Models/KB3D_TST_Set/KB3D_TST_Set.usd", CARGO_MODEL_USD)
+        tex = os.path.join(kit, "Textures", "png2k")
+        os.makedirs(tex)
+        for ch in ("basecolor", "normal", "roughness"):
+            write_png(os.path.join(tex, "KB3D_TST_Concrete_%s.png" % ch))
+        self.settings.set("roots", [{"path": self.root, "kind": "cargo"}], save=False)
+        cache = os.path.join(self.tmp.name, "cache")
+        os.makedirs(cache)
+        self.records, errors = library.scan_roots([(self.root, "cargo")], cache,
+                                                  use_cache=False)
+        self.assertFalse(errors, errors)
+
+    def _rec(self, asset_type):
+        return next(r for r in self.records if r.type == asset_type)
+
+    def test_karma_material_lop_references_usd(self):
+        rec = self._rec("material")
+        stage = hou.node("/stage")
+        nodes, warnings = importers.import_records([rec], self.settings, renderer="karma",
+                                                   target=(None, stage))
+        self.assertFalse(warnings, warnings)
+        sel = nodes[-1]
+        self.assertEqual(sel.type().name(), "setvariant")
+        prim = "/materials/KB3D_TST_Concrete"
+        self.assertEqual(sel.parm("primpattern1").eval(), prim)
+        self.assertEqual(sel.parm("variantset1").eval(), "texture_variant")
+        self.assertEqual(sel.parm("variantname1").eval(), "png2k")
+        ref = sel.input(0)
+        self.assertTrue(ref.type().name().startswith("reference"))
+        self.assertEqual(os.path.normcase(os.path.normpath(ref.parm("filepath1").eval())),
+                         os.path.normcase(os.path.normpath(self.mat_usd)))
+        usd_prim = sel.stage().GetPrimAtPath(prim)
+        self.assertTrue(usd_prim.IsValid())
+        self.assertEqual(usd_prim.GetVariantSet("texture_variant").GetVariantSelection(),
+                         "png2k")
+        self.assertEqual(usd_prim.GetAttribute("ax_res").Get(), "2k")
+
+    def test_material_outside_lop_is_built(self):
+        rec = self._rec("material")
+        nodes, warnings = importers.import_records([rec], self.settings, renderer="karma",
+                                                   target=(None, hou.node("/mat")))
+        self.assertFalse(warnings, warnings)
+        self.assertEqual(nodes[0].parent(), hou.node("/mat"))
+        self.assertNotEqual(nodes[0].type().name(), "setvariant")
+
+    def test_model_lop_selects_variant(self):
+        rec = self._rec("geometry")
+        stage = hou.node("/stage")
+        nodes, warnings = importers.import_records([rec], self.settings, renderer="karma",
+                                                   target=(None, stage),
+                                                   records_all=self.records)
+        self.assertFalse(warnings, warnings)
+        sel = nodes[-1]
+        self.assertEqual(sel.type().name(), "setvariant")
+        self.assertTrue(sel.input(0).type().name().startswith("reference"))
+        self.assertTrue(sel.isDisplayFlagSet())
+        prim = sel.stage().GetPrimAtPath("/assets/KB3D_TST_Set")
+        self.assertEqual(prim.GetVariantSet("texture_variant").GetVariantSelection(), "png2k")

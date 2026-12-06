@@ -12,6 +12,7 @@ import re
 from . import schema
 
 # channel -> keywords (lower case). Two-word keywords are written with "_".
+# Changing the channels or keywords needs a library.INDEX_VERSION bump (cached indexes keep old channels).
 CHANNEL_KEYWORDS = {
     "basecolor": ("basecolor", "base_color", "albedo", "diffuse", "diff", "color", "col"),
     "roughness": ("roughness", "rough"),
@@ -24,13 +25,15 @@ CHANNEL_KEYWORDS = {
     "emission": ("emission", "emissive"),
     "specular": ("specular", "spec"),
     "bump": ("bump",),
+    "translucency": ("translucency", "translucent", "sss"),
     # Recognized so they don't start a new material; not wired by the builders.
-    "other": ("cavity", "translucency", "fuzz", "arm", "orm", "mask", "sss"),
+    "other": ("cavity", "fuzz", "arm", "orm", "mask"),
 }
 CHANNELS = tuple(k for k in CHANNEL_KEYWORDS if k != "other")
 # Channels the material builders and thumbnails wire up.
-WIRED = ("basecolor", "roughness", "metallic", "normal", "opacity", "emission", "displacement")
-COLOR_CHANNELS = {"basecolor", "emission"}
+WIRED = ("basecolor", "roughness", "metallic", "normal", "opacity", "emission", "displacement",
+         "ao", "translucency")
+COLOR_CHANNELS = {"basecolor", "emission", "translucency"}
 
 _KEYWORD_CHANNEL = {}
 for _ch, _words in CHANNEL_KEYWORDS.items():

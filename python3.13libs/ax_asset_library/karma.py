@@ -185,10 +185,12 @@ def bind_asset_material(stage_path, maps):
 
 
 def write_stage(stage_path, layer_path, bounds, image_path, resolution=512, samples=16,
-                ground=True, maps=None):
+                ground=True, maps=None, variant=None):
     """Geometry thumbnail stage. `layer_path` is the asset file, `image_path` the render output.
     `ground` adds the studio backdrop (floor and wall behind the asset). `maps`
-    ({channel: file}) is the asset's material, bound on the asset's prims."""
+    ({channel: file}) is the asset's material, bound on the asset's prims. `variant`
+    (prim path, variant set, variant name) selects a variant of the asset, e.g. the Cargo
+    texture resolution that is on disk."""
     from pxr import Sdf, Usd, UsdGeom
 
     stage = Usd.Stage.CreateNew(stage_path)
@@ -202,6 +204,10 @@ def write_stage(stage_path, layer_path, bounds, image_path, resolution=512, samp
     del stage  # add the asset only once no stage composes this layer: nothing gets loaded here
     layer = Sdf.Layer.FindOrOpen(stage_path)
     layer.subLayerPaths.append(layer_path.replace("\\", "/"))
+    if variant:
+        spec = Sdf.CreatePrimInLayer(layer, variant[0])
+        spec.specifier = Sdf.SpecifierOver
+        spec.variantSelections[variant[1]] = variant[2]
     layer.Save()
     if maps:
         # Composing the stage loads the asset file once, to find its prims and UV primvar.

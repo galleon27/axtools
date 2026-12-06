@@ -21,10 +21,10 @@ TYPE_LABELS = {"geometry": "Geometry", "material": "Material", "hdri": "HDRI", "
 # Types that get a Karma-rendered thumbnail (images use the image itself).
 RENDERABLE_TYPES = ("geometry", "material", "hdri")
 # Root kinds that are third-party libraries browsed in place (read-only, cached records).
-VENDOR_KINDS = ("megascans", "gsg", "folder")
+VENDOR_KINDS = ("megascans", "gsg", "cargo", "folder")
 ROOT_KINDS = ("library",) + VENDOR_KINDS
 ROOT_KIND_LABELS = {"library": "Library", "megascans": "Megascans", "gsg": "Greyscalegorilla",
-                    "folder": "Folder (watch)"}
+                    "cargo": "Kitbash3D Cargo", "folder": "Folder (watch)"}
 
 COLOR_LABELS = (("red", "Red", (220, 60, 60)), ("orange", "Orange", (235, 140, 40)),
                 ("yellow", "Yellow", (230, 205, 50)), ("green", "Green", (80, 180, 80)),

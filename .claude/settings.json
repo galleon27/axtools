@@ -2,7 +2,6 @@
   "permissions": {
     "deny": [
       "Read(./database/**)",
-      "Read(./otls/**)",
       "Read(./gallery/**)",
       "Read(./usd/**)",
       "Read(./presets/**)",

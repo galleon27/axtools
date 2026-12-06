@@ -5,13 +5,13 @@
  used by the application.  Note, that two definitions of the
  same interface or of the interfaces menu are not allowed
  in a single file. -->
-  <interface name="asset_manager" label="Asset Manager" icon="custom_hda_icon" showNetworkNavigationBar="false" help_url="">
+  <interface name="ax_reference_manager" label="AX Reference Manager" icon="custom_hda_icon" showNetworkNavigationBar="false" help_url="">
     <script><![CDATA[import importlib
-import asset_manager
+import ax_reference_manager
 
 def createInterface():
-    importlib.reload(asset_manager)
-    return asset_manager.AssetManagerWindow()
+    importlib.reload(ax_reference_manager)
+    return ax_reference_manager.AXReferenceManagerWindow()
 ]]></script>
     <includeInToolbarMenu menu_position="418" create_separator="false"/>
     <help><![CDATA[]]></help>

@@ -3,7 +3,7 @@ import os
 
 from PySide6 import QtCore, QtGui, QtWidgets
 
-from .. import (folders, gsg, karma, library, megascans, prefs as _prefs, publish, schema,
+from .. import (cargo, folders, gsg, karma, library, megascans, prefs as _prefs, publish, schema,
                 variants)
 
 Qt = QtCore.Qt
@@ -14,7 +14,8 @@ VENDOR_INGEST_NOTE = (
     "files stay where they are unless you tick Copy.")
 ROOT_TYPE_TIP = (
     "Type: Library (folders with asset.json), Megascans (a Megascans download), "
-    "Greyscalegorilla (a GSG library folder), or Folder (watch) for a plain folder of "
+    "Greyscalegorilla (a GSG library folder), Kitbash3D Cargo (the folder Cargo downloads "
+    "kits to), or Folder (watch) for a plain folder of "
     "models, USD components or textures. Vendor and watch-folder roots are browsed in "
     "place; thumbnails go to your prefs folder.")
 
@@ -297,10 +298,12 @@ class SettingsDialog(QtWidgets.QDialog):
     def _browse(self):
         d = QtWidgets.QFileDialog.getExistingDirectory(self, "Library root")
         if d:
-            kind = ("megascans" if megascans.looks_like_download(d)
+            kind = ("cargo" if cargo.looks_like_library(d)
+                    else "megascans" if megascans.looks_like_download(d)
                     else "gsg" if gsg.looks_like_library(d)
                     else "folder" if folders.looks_like_library(d) else "library")
-            var = {"megascans": "MEGASCANS", "gsg": "GSG", "folder": "FOLDER"}.get(kind, "")
+            var = {"megascans": "MEGASCANS", "gsg": "GSG", "cargo": "CARGO",
+                   "folder": "FOLDER"}.get(kind, "")
             used = {(self.table.item(r, 0).text() if self.table.item(r, 0) else "").strip().upper()
                     for r in range(self.table.rowCount())}
             base, n = var, 2

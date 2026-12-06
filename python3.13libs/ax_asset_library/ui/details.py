@@ -227,7 +227,10 @@ class DetailsPane(QtWidgets.QWidget):
         idx = self.version_combo.findData(rec.current)
         self.version_combo.setCurrentIndex(max(0, idx))
         self.version_combo.blockSignals(False)
-        self.version_box.setVisible(bool(rec.version_list))
+        self.version_box.setVisible(bool(rec.version_list) and rec.versioned)
+        if not rec.versioned:
+            self.version_note.hide()
+            return
         self._on_version_changed()
 
     def _on_version_changed(self, *_):
@@ -290,6 +293,12 @@ class DetailsPane(QtWidgets.QWidget):
         if use is None or not use.nodes:
             self.scene_box.hide()
             return
+        if not rec.versioned:
+            self.scene_label.setText("In this scene: %d node(s)" % len(use.nodes))
+            self.btn_scene_update.hide()
+            self.scene_box.show()
+            return
+        self.btn_scene_update.show()
         outdated = len(use.outdated)
         text = "In this scene: " + use.summary()
         if outdated:
@@ -354,7 +363,7 @@ class DetailsPane(QtWidgets.QWidget):
 
         info = rec.info or {}
         row("Version", "%s of %d" % (schema.version_label(rec.current), len(rec.versions))
-            if rec.versions else "")
+            if rec.versions and rec.versioned else "")
         if rec.type == "material":
             row("Channels", html.escape(", ".join(sorted(rec.files))))
         else:
