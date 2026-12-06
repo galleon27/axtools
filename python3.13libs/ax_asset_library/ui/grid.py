@@ -299,7 +299,7 @@ class AssetDelegate(QtWidgets.QStyledItemDelegate):
         res = info.get("resolution")
         if isinstance(res, list) and len(res) == 2:
             parts.append("%d x %d" % tuple(res))
-        if len(rec.versions) > 1:
+        if rec.versioned and len(rec.versions) > 1:
             parts.append(schema.version_label(rec.current))
         return "  \u00b7  ".join(parts)
 
@@ -405,7 +405,7 @@ class AssetDelegate(QtWidgets.QStyledItemDelegate):
         painter.drawText(tr, Qt.AlignmentFlag.AlignCenter, TYPE_LETTERS.get(rec.type, "?"))
 
         # Version, top right, when there is more than one.
-        if len(rec.versions) > 1:
+        if rec.versioned and len(rec.versions) > 1:
             label = schema.version_label(rec.current)
             w = fm.horizontalAdvance(label) + 6
             vr = QtCore.QRect(box.right() - 3 - w, box.y() + 3, w, h)

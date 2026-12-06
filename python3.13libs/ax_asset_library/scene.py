@@ -225,9 +225,9 @@ def update_nodes(rec, nodes, settings, version=None):
             root = settings.root_for(rec.root)
             node.setUserData(importers.UD_ROOT, root["path"] if root else rec.root)
             variation = node_variation(node)
-            node.setComment("%s %s (%s)" % (rec.name, variation, schema.version_label(use))
-                            if variation else
-                            "%s %s" % (rec.name, schema.version_label(use)))
+            comment = importers.node_comment(rec, use, variation)
+            if comment:
+                node.setComment(comment)
     return changed, warnings
 
 

@@ -253,9 +253,9 @@ def records_for(asset, root, thumb_dir, thumbs, mtime):
 def looks_like_library(path):
     """True for a plain folder of models, USD components or textures.
 
-    False for a Megascans or GSG download and for an asset library root (asset.json files
+    False for a Megascans, GSG or Cargo download and for an asset library root (asset.json files
     below it), so Settings picks the right root kind."""
-    if megascans.looks_like_download(path) or _looks_like_gsg(path):
+    if megascans.looks_like_download(path) or _looks_like_gsg(path) or _looks_like_cargo(path):
         return False
     seen = 0
     try:
@@ -286,6 +286,11 @@ def looks_like_library(path):
 def _looks_like_gsg(path):
     from . import gsg
     return gsg.looks_like_library(path)
+
+
+def _looks_like_cargo(path):
+    from . import cargo
+    return cargo.looks_like_library(path)
 
 
 def scan_root(root, cached=None, thumb_dir="", progress=None, on_batch=None, cancelled=None):

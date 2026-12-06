@@ -12,7 +12,7 @@ import sys
 from . import schema, library, prefs  # noqa: F401
 
 # Reload order: dependencies first.
-_SUBMODULES = ("schema", "library", "prefs", "textures", "variants", "megascans", "folders", "gsg", "karma", "thumbnails", "materials", "material_bundle", "resources",
+_SUBMODULES = ("schema", "library", "prefs", "textures", "variants", "megascans", "folders", "gsg", "cargo", "karma", "thumbnails", "materials", "material_bundle", "resources",
                "importers", "publish", "manage", "scene", "dragdrop",
                "ui.grid", "ui.console", "ui.details", "ui.dialogs", "ui.panel")
 

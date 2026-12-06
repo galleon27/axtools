@@ -18,7 +18,7 @@ Claude Code session (`dev/implement-plan.ps1`).
 - `python3.13libs/ax_type/`: type tool (`editor.py`, `layout.py`, `shaping.py`,
   `fonts.py`, `markup.py`, `arrays.py`, `build.py`).
 - `scripts/python/`: standalone single-file tools (`ax_notes.py`, `ax_svg_import.py`,
-  `asset_manager.py`, `swatches_panel.py`, `flow_ease.py`, ...).
+  `ax_reference_manager.py`, `swatches_panel.py`, `flow_ease.py`, ...).
 - Tests: `tests/`, run with hython `-m unittest tests.test_ax_asset_library`
   (the `..._hou` variant also needs hython).
 - Grep only inside `python3.13libs/` or `scripts/python/`, never the repo root.
@@ -29,7 +29,7 @@ Claude Code session (`dev/implement-plan.ps1`).
   a file's symbols. After edits run `codemap update --all` (index in `.codemap/`,
   gitignored; config `.codemaprc`).
 - Otherwise Grep the symbol, then Read with `offset`/`limit`. Never read whole files of
-  1,000+ lines (`ui/panel.py`, `ax_notes.py`, `ax_svg_import.py`, `asset_manager.py`,
+  1,000+ lines (`ui/panel.py`, `ax_notes.py`, `ax_svg_import.py`, `ax_reference_manager.py`,
   `swatches_panel.py`).
 - Don't re-read a file you just edited.
 

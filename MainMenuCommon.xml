@@ -15,13 +15,13 @@ if x:
         ]]></scriptCode>
       </scriptItem>
 
-      <scriptItem id="h.assetmanager">
-        <label>Asset Manager</label>
+      <scriptItem id="h.axreferencemanager">
+        <label>AX Reference Manager</label>
         <scriptCode><![CDATA[
 import hou
-pane = hou.ui.curDesktop().createFloatingPaneTab(hou.paneTabType.PythonPanel, (300,300), (1200,700), "asset_manager")
+pane = hou.ui.curDesktop().createFloatingPaneTab(hou.paneTabType.PythonPanel, (300,300), (1200,700), "ax_reference_manager")
 if pane:
-    pane.floatingPanel().setName("Asset Manager")
+    pane.floatingPanel().setName("AX Reference Manager")
         ]]></scriptCode>
       </scriptItem>
 

@@ -17,7 +17,7 @@ import time
 
 from . import schema
 
-INDEX_VERSION = 3  # bump when AssetRecord fields change: old caches are ignored
+INDEX_VERSION = 4  # bump when AssetRecord fields or texture channel classification change: old caches are ignored
 INDEX_SAVE_INTERVAL_S = 30   # how often a long vendor scan saves its index while it runs
 PARTIAL_INTERVAL_S = 2       # how often a long scan sends its records so far to the panel
 
@@ -60,6 +60,11 @@ class AssetRecord:
     @property
     def broken(self):
         return bool(self.problems)
+
+    @property
+    def versioned(self):
+        """False for vendor assets browsed in place: one read-only version, no version UI."""
+        return not browsed_in_place(self)
 
     def primary_key(self, order):
         return schema.pick_file(self.files, order)
@@ -327,10 +332,11 @@ def dedupe_megascans(records):
 def scan_roots(roots, cache_dir, use_cache=True, progress=None, partial=None, cancelled=None):
     """Scan every root and update their index files.
 
-    `roots` holds expanded paths, or (path, kind) pairs where kind "megascans", "gsg" or
-    "folder" reads a Megascans download, a Greyscalegorilla library or a watch folder in
-    place (megascans.scan_root, gsg.scan_root, folders.scan_root; rendered thumbnails share
-    one cache folder, ids differ by prefix).
+    `roots` holds expanded paths, or (path, kind) pairs where kind "megascans", "gsg",
+    "cargo" or "folder" reads a Megascans download, a Greyscalegorilla library, a Kitbash3D
+    Cargo download or a watch folder in place (megascans.scan_root, gsg.scan_root,
+    cargo.scan_root, folders.scan_root; rendered thumbnails share one cache folder, ids
+    differ by prefix).
     Returns (records, errors).
     Safe to call from a worker thread.
 
@@ -353,9 +359,9 @@ def scan_roots(roots, cache_dir, use_cache=True, progress=None, partial=None, ca
         root, kind = _root_kind(item)
         cached = load_index(cache_dir, root, kind) if use_cache else {}
         if kind in schema.VENDOR_KINDS:
-            from . import folders, gsg, megascans
+            from . import cargo, folders, gsg, megascans
             scan = {"megascans": megascans.scan_root, "gsg": gsg.scan_root,
-                    "folder": folders.scan_root}[kind]
+                    "cargo": cargo.scan_root, "folder": folders.scan_root}[kind]
             state = {"save_failed": False, "saved": None, "shown": None}
 
             def on_batch(batch_records, entries, root=root, kind=kind, state=state):

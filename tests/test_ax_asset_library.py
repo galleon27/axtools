@@ -13,8 +13,8 @@ from unittest import mock
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
                                 "python3.13libs"))
 
-from ax_asset_library import (folders, gsg, karma, library, manage, megascans,  # noqa: E402
-                              prefs, schema, textures, variants)
+from ax_asset_library import (cargo, folders, gsg, karma, library, manage,  # noqa: E402
+                              megascans, prefs, publish, schema, textures, variants)
 
 
 def make_gsg_library(root):
@@ -59,6 +59,34 @@ def make_gsg_library(root):
           {"version": 1, "type": "model", "productCode": "MD001", "assetcode": "A001",
            "name": "Chair", "tags": "wood, furniture"},
           [(md + ".fbx", 0), (md + "_4k_basecolor.tif", 0), (md + "_4k_normal.tif", 0)])
+    return root
+
+
+def make_cargo_library(root):
+    """Fake Kitbash3D Cargo download folder with Cargo's layout (mostly empty files)."""
+    def write(rel, text=""):
+        path = os.path.join(root, rel)
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path, "w") as f:
+            f.write(text)
+        return path
+
+    kit = "KB3D_Test/7.0.5/"
+    write(kit + "Materials/KB3D_TST_Concrete/KB3D_TST_Concrete.usd",
+          '#usda 1.0\n(\n    defaultPrim = "KB3D_TST_Concrete"\n)\n')
+    write(kit + "Models/KB3D_TST_Set/KB3D_TST_Set.usd",
+          '#usda 1.0\n(\n    defaultPrim = "KB3D_TST_Set"\n)\ndef "KB3D_TST_Set"\n{\n'
+          '    float3[] extentsHint = [(-1, 0, -2), (1, 3, 2)]\n}\n')
+    for n in ("payload.usd", "geo.usd", "mtl.usd"):
+        write(kit + "Models/KB3D_TST_Set/" + n)
+    for ch in ("basecolor", "normal", "roughness", "transweight"):
+        write(kit + "Textures/png2k/KB3D_TST_Concrete_%s.png" % ch)
+    write(kit + "Textures/exr2k/KB3D_TST_Concrete_height.exr")
+    write(kit + "Textures/jpg1k/KB3D_TST_Concrete_basecolor.jpg")
+    write("KB3D_Test/7.0.4/Materials/KB3D_TST_Old/KB3D_TST_Old.usd", "#usda 1.0\n")
+    write("GSG_HC018_Light/7.0.1/HDRIs/GSG_A_Studio/GSG_A_Studio.exr")
+    write("GSG_HC018_Light/7.0.1/HDRIs/GSG_A_Studio/GSG_A_Studio.hdr")
+    write("GSG_TC013_Grid/7.0.1/Textures/GSG_TC013_A015_Grid/GSG_TC013_A015_Grid.tif", "x")
     return root
 
 try:
@@ -280,6 +308,16 @@ class VersionTests(unittest.TestCase):
                 json.dump({"version": 1, "root": d, "entries": {"x": {}}}, f)
             self.assertEqual(library.load_index(cache, d), {})
 
+    def test_vendor_records_not_versioned(self):
+        browsed = library.AssetRecord(type="geometry", source_kind="megascans",
+                                      id="megascans:abc:geometry")
+        copied = library.AssetRecord(type="geometry", source_kind="megascans",
+                                     id="5f0c2a9e-1b7d-4c3e-9a1f-2d6b8e4c7a10")
+        plain = library.AssetRecord(type="geometry", source_kind="library", id="x")
+        self.assertFalse(browsed.versioned)
+        self.assertTrue(copied.versioned)
+        self.assertTrue(plain.versioned)
+
 
 class VariantsTests(unittest.TestCase):
     def test_lod_files_and_pick(self):
@@ -421,6 +459,9 @@ class TextureTests(unittest.TestCase):
         self.assertEqual(c("vgvlbhqn_2K_Normal_LOD0.jpg"), ("vgvlbhqn", "normal"))
         self.assertEqual(c("bricks_ambient_occlusion.png"), ("bricks", "ao"))
         self.assertEqual(c("bricks_Cavity.jpg"), ("bricks", "other"))
+        self.assertEqual(c("leaf_Translucency.jpg"), ("leaf", "translucency"))
+        self.assertIn("ao", textures.WIRED)
+        self.assertIn("translucency", textures.WIRED)
         self.assertEqual(c("holiday_photo.jpg"), (None, None))
         self.assertTrue(textures.is_preview("vgvlbhqn_Preview.png"))
         self.assertFalse(textures.is_preview("bricks_albedo.png"))
@@ -1043,6 +1084,130 @@ class GsgTests(unittest.TestCase):
         shutil.copytree(os.path.join(self.root, "hdris"), os.path.join(root2, "hdris"))
         recs, _ = library.scan_roots([(self.root, "gsg"), (root2, "gsg")], self.cache)
         self.assertEqual([r.id for r in recs].count("gsg:HC006_A003:hdri"), 1)
+
+
+class CargoTests(unittest.TestCase):
+    """Kitbash3D Cargo downloads, browsed in place."""
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = make_cargo_library(os.path.join(self.tmp.name, "Cargo"))
+        self.cache = os.path.join(self.tmp.name, "cache")
+        self.kit = os.path.join(self.root, "KB3D_Test", "7.0.5")
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def _asset(self, rel):
+        return cargo.read_asset(os.path.join(self.kit, rel))
+
+    def test_material_plan(self):
+        asset = self._asset("Materials/KB3D_TST_Concrete")
+        self.assertEqual((asset.kind, asset.kit, asset.browse_category),
+                         ("material", "KB3D_Test", "KB3D_Test/Materials"))
+        self.assertIn("kitbash3d", asset.tags)
+        (kind, name, files, info, extra), = cargo.plan(asset)
+        self.assertEqual((kind, name), ("material", "KB3D_TST_Concrete"))
+        self.assertEqual(sorted(files), ["basecolor", "displacement", "normal", "roughness"])
+        for ch in ("basecolor", "normal", "roughness"):
+            self.assertEqual(os.path.basename(os.path.dirname(files[ch])), "png2k")
+        self.assertTrue(files["displacement"].endswith(os.path.join("exr2k",
+                                                                    "KB3D_TST_Concrete_height.exr")))
+        names = sorted(os.path.basename(f) for f in extra)
+        self.assertEqual(names, ["KB3D_TST_Concrete_basecolor.jpg",
+                                 "KB3D_TST_Concrete_transweight.png"])
+        self.assertEqual(info["usd_variant"], "png2k")
+        self.assertEqual(info["usd_variant_set"], "texture_variant")
+        self.assertEqual(info["usd_prim"], "/KB3D_TST_Concrete")
+        self.assertTrue(info["usd_file"].endswith("KB3D_TST_Concrete.usd"))
+        self.assertEqual(info["resolution"], [2048, 2048])
+
+    def test_model_plan(self):
+        (kind, _n, files, info, extra), = cargo.plan(self._asset("Models/KB3D_TST_Set"))
+        self.assertEqual(kind, "geometry")
+        self.assertEqual(list(files), ["usd"])
+        self.assertTrue(files["usd"].endswith("KB3D_TST_Set.usd"))
+        self.assertEqual(info["bounds"], [[-1.0, 0.0, -2.0], [1.0, 3.0, 2.0]])
+        self.assertEqual(info["usd_variant"], "png2k")
+        self.assertNotIn("component_dir", info)
+        self.assertEqual(sorted(os.path.basename(f) for f in extra),
+                         ["geo.usd", "mtl.usd", "payload.usd"])
+
+    def test_hdri_and_texture(self):
+        hd = cargo.read_asset(os.path.join(self.root, "GSG_HC018_Light", "7.0.1", "HDRIs",
+                                           "GSG_A_Studio"))
+        self.assertIn("greyscalegorilla", hd.tags)
+        (kind, _n, files, _i, extra), = cargo.plan(hd)
+        self.assertEqual(kind, "hdri")
+        self.assertTrue(files["hdri"].endswith(".exr"))
+        self.assertEqual([schema.file_ext(f) for f in extra], [".hdr"])
+        tx = cargo.read_asset(os.path.join(self.root, "GSG_TC013_Grid", "7.0.1", "Textures",
+                                           "GSG_TC013_A015_Grid"))
+        (kind, _n, files, _i, _e), = cargo.plan(tx)
+        self.assertEqual(kind, "image")
+        self.assertTrue(files["image"].endswith(".tif"))
+
+    def test_resolution_folders_not_assets(self):
+        for rel in ("Textures/png2k", "Textures/exr2k", "Textures/jpg1k"):
+            self.assertIsNone(self._asset(rel))
+
+    def test_old_version_skipped(self):
+        self.assertIsNone(cargo.read_asset(os.path.join(
+            self.root, "KB3D_Test", "7.0.4", "Materials", "KB3D_TST_Old")))
+
+    def test_scan_in_place(self):
+        before = sorted(os.walk(self.root))
+        recs, errs = library.scan_roots([(self.root, "cargo")], self.cache)
+        self.assertEqual(errs, [])
+        self.assertEqual(sorted(os.walk(self.root)), before)       # nothing written there
+        self.assertEqual(sorted(r.id for r in recs), [
+            "cargo:GSG_A_Studio:hdri", "cargo:GSG_TC013_A015_Grid:image",
+            "cargo:KB3D_TST_Concrete:material", "cargo:KB3D_TST_Set:geometry"])
+        self.assertTrue(all(r.source_kind == "cargo" for r in recs))
+        by_id = {r.id: r for r in recs}
+        self.assertEqual(by_id["cargo:KB3D_TST_Set:geometry"].info["usd_variant"], "png2k")
+        self.assertEqual(by_id["cargo:KB3D_TST_Concrete:material"].category,
+                         "KB3D_Test/Materials")
+        again, _ = library.scan_roots([(self.root, "cargo")], self.cache)
+        self.assertEqual(sorted(r.key for r in again), sorted(r.key for r in recs))
+        cached = {r.id: r for r in again}
+        self.assertEqual(cached["cargo:KB3D_TST_Concrete:material"].info["usd_variant"],
+                         "png2k")
+
+    def test_detection(self):
+        self.assertTrue(cargo.looks_like_library(self.root))
+        self.assertTrue(cargo.looks_like_library(os.path.join(self.root, "KB3D_Test")))
+        self.assertTrue(cargo.looks_like_library(self.kit))
+        self.assertFalse(folders.looks_like_library(self.root))
+        gsg_root = make_gsg_library(os.path.join(self.tmp.name, "gsg"))
+        self.assertFalse(cargo.looks_like_library(gsg_root))
+        empty = os.path.join(self.tmp.name, "empty")
+        os.makedirs(empty)
+        self.assertFalse(cargo.looks_like_library(empty))
+
+    def test_prefs_kind(self):
+        s = prefs.Prefs(os.path.join(self.tmp.name, "p.json"))
+        s.set("roots", [{"path": "a", "kind": "cargo"}])
+        (root,) = s.roots()
+        self.assertEqual((root["kind"], root["read_only"]), ("cargo", True))
+
+    def test_copy_refused(self):
+        recs, _ = library.scan_roots([(self.root, "cargo")], self.cache)
+        plan = publish.plan_from_records(recs, recs)
+        self.assertEqual(plan.items, [])
+        self.assertEqual(len(plan.skipped), len(recs))
+
+    @unittest.skipUnless(HAVE_PXR, "needs pxr")
+    def test_thumbnail_stage_variant(self):
+        from pxr import Sdf
+        stage = os.path.join(self.tmp.name, "thumb.usda")
+        layer = os.path.join(self.kit, "Models", "KB3D_TST_Set", "KB3D_TST_Set.usd")
+        karma.write_stage(stage, layer, [[-1, 0, -2], [1, 3, 2]],
+                          os.path.join(self.tmp.name, "t.jpg"),
+                          variant=("/KB3D_TST_Set", "texture_variant", "png2k"))
+        lyr = Sdf.Layer.FindOrOpen(stage)          # keep the layer alive while reading specs
+        spec = lyr.GetPrimAtPath("/KB3D_TST_Set")
+        self.assertEqual(spec.specifier, Sdf.SpecifierOver)
+        self.assertEqual(spec.variantSelections["texture_variant"], "png2k")
 
 
 class FoldersTests(unittest.TestCase):

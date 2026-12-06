@@ -197,6 +197,15 @@ def _lop_type(names):
     raise AssetImportError("No LOP node type found among: %s" % ", ".join(names))
 
 
+def node_comment(rec, version, variation=None):
+    """Network comment for an imported node, or "" for assets without versioning."""
+    if not rec.versioned:
+        return ""
+    label = schema.version_label(version)
+    return ("%s %s (%s)" % (rec.name, variation, label) if variation
+            else "%s %s" % (rec.name, label))
+
+
 def _tag_node(node, rec, settings, version, variation=None):
     root = settings.root_for(rec.root)
     node.setUserData(UD_ID, rec.id or "")
@@ -204,10 +213,10 @@ def _tag_node(node, rec, settings, version, variation=None):
     node.setUserData(UD_ROOT, root["path"] if root else rec.root)  # "$AX_ASSET_LIB" when typed so
     if variation:
         node.setUserData(UD_VARIATION, str(variation))
-    node.setComment("%s %s" % (rec.name, schema.version_label(version))
-                    if not variation else "%s %s (%s)" % (rec.name, variation,
-                                                          schema.version_label(version)))
-    node.setGenericFlag(hou.nodeFlag.DisplayComment, True)
+    comment = node_comment(rec, version, variation)
+    if comment:
+        node.setComment(comment)
+        node.setGenericFlag(hou.nodeFlag.DisplayComment, True)
 
 
 def _anchor(network):
@@ -514,6 +523,28 @@ def _variations_lop(network, rec, sets, settings, version, pos, prim, anchor=Non
     return sel
 
 
+def _set_usd_variant(network, rec, input_node, prim, settings, version):
+    """Set Variant LOP after `input_node` that selects the variant a record keeps in its info
+    (usd_variant_set / usd_variant: Cargo's texture_variant that is on disk). Returns the new
+    node, or `input_node` when the record names no variant."""
+    info = rec.info or {}
+    vset, name = info.get("usd_variant_set"), info.get("usd_variant")
+    if not vset or not name:
+        return input_node
+    sel = network.createNode("setvariant", unique_name(network, rec.name + "_texture_variant"))
+    sel.setInput(0, input_node)
+    for parm, value in (("primpattern1", prim), ("variantset1", vset),
+                        ("variantname1", name)):
+        if sel.parm(parm) is None:
+            raise AssetImportError("%s has no %s parameter." % (sel.type().name(), parm))
+        sel.parm(parm).set(value)
+    sel.setPosition(input_node.position() + hou.Vector2(0, -1))
+    if input_node.isDisplayFlagSet():
+        sel.setDisplayFlag(True)
+    _tag_node(sel, rec, settings, version)
+    return sel
+
+
 def _import_geometry(rec, network, ctx, pos, anchor, settings, version, opts):
     if ctx not in ALLOWED_CONTEXTS["geometry"]:
         raise AssetImportError("geometry imports into %s." % TYPE_WHERE["geometry"])
@@ -612,6 +643,7 @@ def _import_geometry(rec, network, ctx, pos, anchor, settings, version, opts):
         if last.isDisplayFlagSet():
             xf.setDisplayFlag(True)
         last = xf
+    last = _set_usd_variant(network, rec, last, prim, settings, version)
     if mrec is not None:
         lib = network.createNode("materiallibrary",
                                  unique_name(network, rec.name + "_material"))
@@ -636,6 +668,9 @@ def _import_material(rec, network, ctx, pos, anchor, settings, version, opts):
     disp = (rec.info or {}).get("displacement_scale")
     try:
         if ctx == "lop":
+            info = rec.info or {}
+            if renderer == "karma" and info.get("usd_file")                     and os.path.isfile(info["usd_file"]):
+                return _reference_usd_material(rec, network, pos, anchor, settings, version)
             lib = network.createNode("materiallibrary", unique_name(network, rec.name))
             mat = materials.build(lib, schema.sanitize_name(rec.name), maps, renderer,
                                   lop=True, disp_scale=disp)
@@ -666,6 +701,21 @@ def _import_material(rec, network, ctx, pos, anchor, settings, version, opts):
         return mat
     except materials.MaterialError as e:
         raise AssetImportError(str(e))
+
+
+def _reference_usd_material(rec, network, pos, anchor, settings, version):
+    """Reference LOP for a vendor's own USD material (Cargo, MaterialX) under /materials,
+    plus a Set Variant LOP that selects the texture resolution on disk."""
+    info = rec.info or {}
+    ref = network.createNode(_lop_type(LOP_REFERENCE_TYPES), unique_name(network, rec.name))
+    if _set_first(ref, ("filepath1", "filepath"), info["usd_file"]) is None:
+        raise AssetImportError("%s has no file path parameter." % ref.type().name())
+    prim = "/materials/" + schema.sanitize_name(rec.name)
+    _set_first(ref, ("primpath1", "primpath"), prim)
+    _wire_lop(ref, anchor)
+    ref.setPosition(pos)
+    _tag_node(ref, rec, settings, version)
+    return _set_usd_variant(network, rec, ref, prim, settings, version)
 
 
 # --- HDRIs / images ---------------------------------------------------------------------

@@ -11,6 +11,7 @@ from . import textures
 RENDERERS = (("karma", "Karma"), ("octane", "Octane"), ("redshift", "Redshift"))
 RENDERER_LABELS = dict(RENDERERS)
 DEFAULT_DISPLACEMENT = 0.01
+TRANSMISSION_WEIGHT = 0.5  # set with a translucency map, which drives transmission colour
 
 
 class MaterialError(Exception):
@@ -79,7 +80,18 @@ def _karma(parent, name, maps, disp_scale):
         return img
 
     if "basecolor" in maps:
-        surf.setNamedInput("base_color", image("basecolor", "color3", "srgb_texture"), 0)
+        base = image("basecolor", "color3", "srgb_texture")
+        if "ao" in maps:  # no AO input on the surface: multiply it into base colour
+            mult = mat.createNode("mtlxmultiply", "basecolor_ao")
+            _set(mult, "signature", "color3")
+            mult.setNamedInput("in1", base, 0)
+            mult.setNamedInput("in2", image("ao", "color3", "Raw"), 0)
+            base = mult
+        surf.setNamedInput("base_color", base, 0)
+    if "translucency" in maps:
+        surf.setNamedInput("transmission_color", image("translucency", "color3", "srgb_texture"), 0)
+        _set(surf, "transmission", TRANSMISSION_WEIGHT)
+        _set(surf, "thin_walled", 1)
     if "roughness" in maps:
         surf.setNamedInput("specular_roughness", image("roughness", "default", "Raw"), 0)
     if "metallic" in maps:
@@ -130,7 +142,17 @@ def _octane(parent, name, maps, disp_scale):
         return img
 
     if "basecolor" in maps:
-        surf.setNamedInput("baseColor", image("basecolor", False), 0)
+        base = image("basecolor", False)
+        if "ao" in maps:  # no AO input on the surface: multiply it into base colour
+            mult = mat.createNode("NT_TEX_MULTIPLY", "basecolor_ao")
+            mult.setNamedInput("texture1", base, 0)
+            mult.setNamedInput("texture2", image("ao", False), 0)
+            base = mult
+        surf.setNamedInput("baseColor", base, 0)
+    if "translucency" in maps:
+        surf.setNamedInput("transmissionColor", image("translucency", False), 0)
+        _set(surf, "transmission", TRANSMISSION_WEIGHT)
+        _set(surf, "thinWall", 1)
     if "roughness" in maps:
         surf.setNamedInput("roughness", image("roughness", True), 0)
     if "metallic" in maps:
@@ -169,7 +191,17 @@ def _redshift(parent, name, maps, disp_scale, usd):
         return img
 
     if "basecolor" in maps:
-        surf.setNamedInput("base_color", image("basecolor"), 0)
+        base = image("basecolor")
+        if "ao" in maps:  # no AO input on the surface: multiply it into base colour
+            mult = mat.createNode("redshift::RSMathMul", "basecolor_ao")
+            mult.setInput(0, base)
+            mult.setInput(1, image("ao"))
+            base = mult
+        surf.setNamedInput("base_color", base, 0)
+    if "translucency" in maps:
+        surf.setNamedInput("transmission_color", image("translucency"), 0)
+        _set(surf, "transmission_weight", TRANSMISSION_WEIGHT)
+        _set(surf, "geometry_thin_walled", 1)
     if "roughness" in maps:
         surf.setNamedInput("specular_roughness", image("roughness"), 0)
     if "metallic" in maps:

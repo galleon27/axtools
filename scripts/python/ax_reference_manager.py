@@ -1,5 +1,5 @@
 """
-Houdini Asset Manager - Shelf Tool Script
+AX Reference Manager - Shelf Tool Script
 ==========================================
 Paste this entire script into a Houdini Shelf Tool (RMB on shelf → New Tool → Script tab).
 
@@ -498,10 +498,10 @@ class ActionsDelegate(QtWidgets.QStyledItemDelegate):
         return False
 
 
-class AssetManagerWindow(QtWidgets.QWidget):
+class AXReferenceManagerWindow(QtWidgets.QWidget):
     def __init__(self, parent=None):
         super().__init__(parent)
-        self.setWindowTitle("Houdini Asset Manager")
+        self.setWindowTitle("AX Reference Manager")
         self.resize(1200, 650)
         
 
@@ -544,7 +544,7 @@ class AssetManagerWindow(QtWidgets.QWidget):
         h_lay.setContentsMargins(6, 4, 6, 4)
         h_lay.setSpacing(4)
 
-        title = QtWidgets.QLabel("Asset Manager")
+        title = QtWidgets.QLabel("AX Reference Manager")
         title.setStyleSheet("font-size:13px; font-weight:bold;")
         h_lay.addWidget(title)
 
@@ -959,7 +959,7 @@ class AssetManagerWindow(QtWidgets.QWidget):
         if not new_path:
             return
 
-        with hou.undos.group("Asset Manager: Relink"):
+        with hou.undos.group("AX Reference Manager: Relink"):
             e["parm"].set(new_path)
 
         self.status_label.setText(f"Relinked {e['node_path']} → {new_path}")
@@ -973,7 +973,7 @@ class AssetManagerWindow(QtWidgets.QWidget):
             return
         entries = [self._filtered[r] for r in rows if r < len(self._filtered)]
         count = 0
-        with hou.undos.group("Asset Manager: Relink Selected"):
+        with hou.undos.group("AX Reference Manager: Relink Selected"):
             for e in entries:
                 current = e["expanded"] or ""
                 start_dir = os.path.dirname(current) if current else ""
@@ -1094,7 +1094,7 @@ class AssetManagerWindow(QtWidgets.QWidget):
             return
 
         count = 0
-        with hou.undos.group("Asset Manager: Search in Directory"):
+        with hou.undos.group("AX Reference Manager: Search in Directory"):
             for e, new_path in found:
                 try:
                     e["parm"].set(new_path)
@@ -1164,7 +1164,7 @@ class AssetManagerWindow(QtWidgets.QWidget):
             return 0
 
         count = 0
-        with hou.undos.group("Asset Manager: Find & Replace"):
+        with hou.undos.group("AX Reference Manager: Find & Replace"):
             for e in entries:
                 old_val = e["raw"]
                 new_val = pattern.sub(replace_text, old_val)
@@ -1238,7 +1238,7 @@ class AssetManagerWindow(QtWidgets.QWidget):
         entries = self._selected_or_all()
         variables = self._houdini_variables()
         count = 0
-        with hou.undos.group("Asset Manager: Make Absolute"):
+        with hou.undos.group("AX Reference Manager: Make Absolute"):
             for e in entries:
                 raw = e["raw"]
                 if "$" not in raw:
@@ -1261,7 +1261,7 @@ class AssetManagerWindow(QtWidgets.QWidget):
         entries   = self._selected_or_all()
         variables = self._houdini_variables() 
         count = 0
-        with hou.undos.group("Asset Manager: Make Relative"):
+        with hou.undos.group("AX Reference Manager: Make Relative"):
             for e in entries:
                 raw      = e["raw"]
                 absolute = e["expanded"].replace("\\", "/").rstrip("/")
@@ -1421,14 +1421,14 @@ class SearchResultsDialog(QtWidgets.QDialog):
 # Entry points
 # ---------------------------------------------------------------------------
 def createInterface():
-    widget = AssetManagerWindow()
+    widget = AXReferenceManagerWindow()
     return widget
 
-def launch_asset_manager():
-    win = AssetManagerWindow(parent=hou.qt.mainWindow())
+def launch_ax_reference_manager():
+    win = AXReferenceManagerWindow(parent=hou.qt.mainWindow())
     win.setWindowFlags(QtCore.Qt.WindowType.Window)
     win.show()
-    hou.session.__asset_manager_win__ = win
+    hou.session.__ax_reference_manager_win__ = win
 
 if __name__ == "__main__":
-    launch_asset_manager()
+    launch_ax_reference_manager()

@@ -51,7 +51,9 @@ class UnifiedMaterialBuilder:
             'opacity': {'suffixes': self.node.parm('opacity_suffix').eval().split(), 'dir_parm': 'opacitydir'},
             'normal': {'suffixes': self.node.parm('normal_suffix').eval().split(), 'dir_parm': 'normaldir'},
             'displacement': {'suffixes': self.node.parm('displacement_suffix').eval().split(), 'dir_parm': 'displacementdir'},
-            'emission': {'suffixes': self.node.parm('emission_suffix').eval().split(), 'dir_parm': 'emissivedir'}
+            'emission': {'suffixes': self.node.parm('emission_suffix').eval().split(), 'dir_parm': 'emissivedir'},
+            # Older HDA instances have no translucency parms; fall back to the default suffix.
+            'translucency': {'suffixes': self._suffixes('translucency_suffix', 'translucency'), 'dir_parm': 'translucencydir'}
         }
 
         if self.engine == 'octane':
@@ -64,6 +66,7 @@ class UnifiedMaterialBuilder:
             configs['normal'].update({'type': 'NT_TEX_IMAGE', 'color_space': 'NAMED_COLOR_SPACE_OTHER', 'input': 'normal'})
             configs['displacement'].update({'type': 'NT_TEX_FLOATIMAGE', 'color_space': 'NAMED_COLOR_SPACE_OTHER', 'input': 'displacement'})
             configs['emission'].update({'type': 'NT_TEX_IMAGE', 'color_space': 'NAMED_COLOR_SPACE_SRGB', 'input': 'emission'})
+            configs['translucency'].update({'type': 'NT_TEX_IMAGE', 'color_space': 'NAMED_COLOR_SPACE_SRGB', 'input': 'transmissionColor'})
             self.file_parm = 'A_FILENAME'
             self.cs_parm = 'colorSpace'
 
@@ -78,10 +81,16 @@ class UnifiedMaterialBuilder:
             configs['normal'].update({'color_space': 'Raw', 'input': 'bump_input'})
             configs['displacement'].update({'color_space': 'Raw', 'input': 'Displacement'})
             configs['emission'].update({'color_space': 'auto', 'input': 'emission_color'})
+            configs['translucency'].update({'color_space': 'sRGB', 'input': 'refr_color'})
             self.file_parm = 'tex0'
             self.cs_parm = 'tex0_colorSpace'
 
         return configs
+
+    def _suffixes(self, parm_name, default):
+        """Suffix list from a string parm, or [default] when the parm doesn't exist."""
+        parm = self.node.parm(parm_name)
+        return parm.eval().split() if parm else [default]
 
     def _cache_directory_files(self):
         """Pre-scans the directory to avoid repeated OS calls."""
@@ -335,6 +344,21 @@ class UnifiedMaterialBuilder:
             
         return made_change
 
+    def setup_translucency(self, material, material_node, name):
+        """Wires the translucency map into transmission colour, then sets transmission weight
+        to 0.5 and thin walled on when the map is new or changed (so later edits survive)."""
+        changed = self.create_texture_node('translucency', material, material_node, name)
+        if changed:
+            if self.engine == 'octane':
+                weight, thin = 'transmission', 'thinWall'
+            else:  # Redshift Standard Material
+                weight, thin = 'refr_weight', 'refr_thin_walled'
+            for parm_name, value in ((weight, 0.5), (thin, 1)):
+                parm = material_node.parm(parm_name)
+                if parm:
+                    parm.set(value)
+        return changed
+
     def build(self):
         """The main execution method that orchestrates the material creation and updates."""
         material_names = sorted(self.material_inventory.keys())
@@ -363,7 +387,8 @@ class UnifiedMaterialBuilder:
                     self.create_texture_node('metallic', material, material_node, name),
                     self.create_texture_node('normal', material, material_node, name),
                     self.create_texture_node('opacity', material, material_node, name),
-                    self.create_texture_node('displacement', material, material_node, name, 
+                    self.setup_translucency(material, material_node, name),
+                    self.create_texture_node('displacement', material, material_node, name,
                                              secondary_node_type='NT_VERTEX_DISPLACEMENT', defaults={'black_level': 0.5, 'amount': disp_amount}),
                     self.create_texture_node('emission', material, material_node, name, 
                                              secondary_node_type='NT_EMIS_TEXTURE', secondary_input='efficiency_or_texture')
@@ -373,6 +398,7 @@ class UnifiedMaterialBuilder:
                     self.create_texture_node('roughness', material, material_node, name),
                     self.create_texture_node('metallic', material, material_node, name),
                     self.create_texture_node('opacity', material, material_node, name),
+                    self.setup_translucency(material, material_node, name),
                     self.create_texture_node('emission', material, material_node, name),
                     self.create_texture_node('normal', material, material_node, name, 
                                              secondary_node_type='redshift::BumpMap', secondary_input='input', defaults={'inputType': '1'}),

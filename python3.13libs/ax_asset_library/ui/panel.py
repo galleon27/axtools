@@ -433,11 +433,12 @@ class AssetLibraryPanel(QtWidgets.QWidget):
         self._partial_shown = True
 
     def _guess_vendor(self, root):
-        """"megascans", "gsg" or "folder" when a library root looks like one."""
+        """"cargo", "megascans", "gsg" or "folder" when a library root looks like one."""
         cache = self.__dict__.setdefault("_vendor_guess", {})
         if root not in cache:
-            from .. import folders, gsg, megascans
-            cache[root] = ("megascans" if megascans.looks_like_download(root)
+            from .. import cargo, folders, gsg, megascans
+            cache[root] = ("cargo" if cargo.looks_like_library(root)
+                           else "megascans" if megascans.looks_like_download(root)
                            else "gsg" if gsg.looks_like_library(root)
                            else "folder" if folders.looks_like_library(root) else None)
         return cache[root]
@@ -1060,7 +1061,9 @@ class AssetLibraryPanel(QtWidgets.QWidget):
                 menu.addAction("Import as material only",
                                lambda: self._import_records(recs, as_geometry=False))
             menu.addAction("Copy path", self._copy_paths)
-            vendor_recs = [r for r in recs if library.browsed_in_place(r)]
+            # Cargo records stay in place: their USD files point at the kit's other folders.
+            vendor_recs = [r for r in recs if library.browsed_in_place(r)
+                           and r.source_kind != "cargo"]
             if vendor_recs:
                 menu.addAction("Add to library...", lambda rs=vendor_recs: self._ingest(
                     [], plan=publish.plan_from_records(rs, self.records)))
@@ -1069,7 +1072,7 @@ class AssetLibraryPanel(QtWidgets.QWidget):
                 menu.addAction("Thumbnail from image...", self._set_thumbnail)
             if any(r.type in publish.RENDERABLE_TYPES for r in recs):
                 menu.addAction("Render thumbnail (Karma)", self._render_selected)
-            if len(recs) == 1 and recs[0].type == "geometry":
+            if len(recs) == 1 and recs[0].type == "geometry" and recs[0].versioned:
                 menu.addAction("Save selected node as new version",
                                lambda: self._publish(recs[0]))
             menu.addSeparator()
@@ -1090,7 +1093,7 @@ class AssetLibraryPanel(QtWidgets.QWidget):
             used = [self._usage[r.key] for r in recs if r.key in self._usage]
             if used:
                 menu.addAction("Select nodes in scene", self._scene_select_selected)
-                if any(u.outdated for u in used):
+                if any(u.outdated for u in used if u.rec.versioned):
                     menu.addAction("Update scene nodes to current version",
                                    self._scene_update_selected)
             editable = [r for r in recs if not self._read_only(r) and not r.broken]
@@ -1198,7 +1201,7 @@ class AssetLibraryPanel(QtWidgets.QWidget):
         changed, warnings = 0, []
         for r in self.view.selected_records():
             use = self._usage.get(r.key)
-            if use is None or not use.outdated:
+            if use is None or not r.versioned or not use.outdated:
                 continue
             n, w = scene.update_nodes(r, use.outdated, self.settings)
             changed += n
