@@ -76,7 +76,9 @@ Importer/exporter is decided by what the node does, not its name.
 - Button callbacks: `import ax_<name>; ax_<name>.<fn>(kwargs["node"])`. With a
   PythonModule, `hou.phm().<fn>(kwargs)` also works, but it only forwards to the
   external module.
-- Menu scripts: `import ax_<name>; return ax_<name>.<menu_fn>(kwargs["node"])`.
+- Menu scripts: two lines, `import ax_<name>` then `return ax_<name>.<menu_fn>(kwargs["node"])`.
+  Houdini evaluates a one-line menu script as an expression, so `import ...; return ...`
+  on one line is a SyntaxError.
 - Never use a Python SOP, for cooking or anything else.
 - VEX-based tools stay as wrangles inside the HDA. Don't write or call their logic from
   external Python, and don't add Python callbacks or helper buttons to them unless asked.
