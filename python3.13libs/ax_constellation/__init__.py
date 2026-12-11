@@ -7,11 +7,16 @@ import importlib
 
 from . import image, graph, astro, build
 
-__all__ = ["rebuild", "clear_cache", "dev_reload"]
+__all__ = ["cook", "rebuild", "clear_cache", "dev_reload"]
+
+
+def cook(sop):
+    """Body of the Python SOP `catalog` inside the HDA: build the catalog geometry."""
+    build.cook(sop)
 
 
 def rebuild(node):
-    """Reload button: rebuild the catalog from the image and store it in the HDA's Stash."""
+    """Reload button: drop the cached image masks and recook the catalog."""
     build.rebuild(node)
 
 

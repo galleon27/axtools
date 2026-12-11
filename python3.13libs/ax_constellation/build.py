@@ -1,6 +1,6 @@
 """Catalog generation and geometry building for the AX_constellation HDA.
 
-generate() is plain numpy; to_geometry() and rebuild() are the only parts that use hou.
+generate() is plain numpy; to_geometry() and cook() are the only parts that use hou.
 """
 import os
 
@@ -38,23 +38,6 @@ def _read_settings(node):
     path = _parm(node, "image", "") or ""
     settings["image_path"] = os.path.normpath(hou.text.expandString(path)) if path else ""
     return settings
-
-
-def _report_warnings(node, warnings):
-    """Show each unique soft problem once.
-
-    node.addWarning() only works while a node cooks, and Reload runs from a button, so the
-    messages go to one dialog (or stdout without a UI).
-    """
-    import hou
-    unique = list(dict.fromkeys(warnings))
-    if not unique:
-        return
-    text = "%s:\n%s" % (node.path(), "\n".join(unique))
-    if hou.isUIAvailable():
-        hou.ui.displayMessage(text, severity=hou.severityType.Warning)
-    else:
-        print("Warning: " + text)
 
 
 # -----------------------------------------------------------------------------
@@ -327,19 +310,26 @@ def to_geometry(cat):
 # Entry points
 # -----------------------------------------------------------------------------
 
-def rebuild(node):
-    """Reload button: read the image again, rebuild the catalog and store it in the Stash."""
+def cook(sop):
+    """Python SOP body: build the catalog from the parent HDA's parameters into `sop`'s geometry."""
     import hou
-    image.clear_cache()
     try:
-        cat = generate(_read_settings(node))
+        cat = generate(_read_settings(sop.parent()))
     except (ValueError, OSError) as ex:
         raise hou.NodeError(str(ex))
-    stash = node.node("stash_catalog")
-    if stash is None:
-        raise hou.NodeError("stash_catalog node not found inside %s" % node.path())
-    stash.parm("stash").set(to_geometry(cat))
-    _report_warnings(node, cat["warnings"])
+    sop.geometry().merge(to_geometry(cat))
+    for message in dict.fromkeys(cat["warnings"]):
+        sop.addWarning(message)
+
+
+def rebuild(node):
+    """Reload button: drop the cached image masks and recook the catalog, which re-reads the image."""
+    import hou
+    image.clear_cache()
+    sop = node.node("catalog")
+    if sop is None:
+        raise hou.NodeError("catalog node not found inside %s" % node.path())
+    sop.cook(force=True)
 
 
 def clear_cache(node=None):
