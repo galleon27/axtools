@@ -11,6 +11,15 @@ in an Animation Editor.
 
 Curves use CSS-style cubic-bezier(x1, y1, x2, y2) on a normalised 0..1
 segment, the same notation Flow uses in After Effects.
+
+The Dynamic presets (Bounce, Elastic, Settle) can't be drawn with one cubic,
+so they add keys inside each selected segment, replacing any keys already
+between the two selected ones. Amplitude and Count shape them; the Ease side
+option doesn't apply. With one key selected, Out presets and Settle use the
+segment coming into the key, so the motion lands on it; In and In Out use
+the segment leaving it. If that neighbour is missing, the other one is used.
+Applying any preset over a Dynamic one replaces it, with one key selected or
+two, and selecting one of its in-between keys selects the whole segment.
 """
 
 import json
@@ -71,9 +80,31 @@ BUILTIN_PRESETS = [
 
     # Logistic 1 / (1 + e^(-10(t - 0.5))): mid slope 1 / (1 - x1) ~= 2.5.
     ("InOut", "Sigmoid", (0.6, 0.0, 0.4, 1.0)),
+
+    ("Out", "Overshoot Soft", (0.34, 1.3, 0.64, 1.0)),
+    ("Out", "Overshoot Strong", (0.3, 2.0, 0.6, 1.0)),
+    ("InOut", "Anticipate", (0.5, -0.5, 0.7, 1.0)),
+    ("Out", "Snap", (0.05, 0.7, 0.1, 1.0)),
+    ("InOut", "Swift Out", (0.55, 0.0, 0.1, 1.0)),
 ]
 
-CATEGORIES = ["All", "Basic", "In", "Out", "InOut", "Custom"]
+# (category, name, (kind, mode, amplitude, count)). These add keys inside the
+# segment: one cubic can't bounce or oscillate.
+MULTI_PRESETS = [
+    ("Dynamic", "Bounce In", ("bounce", "in", 0.25, 3)),
+    ("Dynamic", "Bounce Out", ("bounce", "out", 0.25, 3)),
+    ("Dynamic", "Bounce In Out", ("bounce", "inout", 0.25, 3)),
+    ("Dynamic", "Elastic In", ("elastic", "in", 0.35, 3)),
+    ("Dynamic", "Elastic Out", ("elastic", "out", 0.35, 3)),
+    ("Dynamic", "Elastic In Out", ("elastic", "inout", 0.35, 3)),
+    ("Dynamic", "Settle", ("elastic", "out", 0.2, 1)),
+]
+MULTI_KINDS = ("bounce", "elastic")
+MULTI_MODES = ("in", "out", "inout")
+MULTI_AMP_RANGE = (0.01, 0.9)
+MULTI_COUNT_RANGE = (1, 8)
+
+CATEGORIES = ["All", "Basic", "In", "Out", "InOut", "Dynamic", "Custom"]
 
 SIDE_BOTH = "Both"
 SIDE_START = "Start key only"
@@ -89,22 +120,46 @@ def _presets_path():
     return os.path.join(pref_dir, "flow_ease_presets.json")
 
 
+def _parse_user_preset(item):
+    """(name, spec) from a JSON entry, or None if it's malformed."""
+    try:
+        if "multi" in item:
+            m = item["multi"]
+            if m["kind"] not in MULTI_KINDS or m["mode"] not in MULTI_MODES:
+                return None
+            amp, count = _clamp_multi(m["amplitude"], m["count"])
+            return item["name"], (m["kind"], m["mode"], amp, count)
+        bez = tuple(float(v) for v in item["bezier"])
+        return (item["name"], bez) if len(bez) == 4 else None
+    except (KeyError, TypeError, ValueError):
+        return None
+
+
 def load_user_presets():
-    """Return a list of (name, (x1, y1, x2, y2)) saved by the user."""
+    """Return a list of (name, spec) saved by the user.
+
+    spec is (x1, y1, x2, y2) or a multi-key (kind, mode, amplitude, count).
+    """
     path = _presets_path()
     if not os.path.isfile(path):
         return []
     try:
         with open(path, "r", encoding="utf-8") as f:
             data = json.load(f)
-        return [(item["name"], tuple(float(v) for v in item["bezier"]))
-                for item in data]
-    except (OSError, ValueError, KeyError, TypeError):
+        return [p for p in map(_parse_user_preset, data) if p is not None]
+    except (OSError, ValueError, TypeError):
         return []
 
 
 def save_user_presets(presets):
-    data = [{"name": name, "bezier": list(bez)} for name, bez in presets]
+    data = []
+    for name, spec in presets:
+        if is_multi(spec):
+            kind, mode, amp, count = spec
+            data.append({"name": name, "multi": {
+                "kind": kind, "mode": mode, "amplitude": amp, "count": count}})
+        else:
+            data.append({"name": name, "bezier": list(spec)})
     with open(_presets_path(), "w", encoding="utf-8") as f:
         json.dump(data, f, indent=2)
 
@@ -164,6 +219,113 @@ def bezier_point(bez, s):
     x = 3 * u * u * s * x1 + 3 * u * s * s * x2 + s ** 3
     y = 3 * u * u * s * y1 + 3 * u * s * s * y2 + s ** 3
     return x, y
+
+
+# ---------------------------------------------------------------------------
+# Multi-key curves (bounce, elastic)
+# ---------------------------------------------------------------------------
+#
+# A multi-key curve is a list of (t, v, slope_in, slope_out) points on the
+# normalised 0..1 segment. Between two points the curve is a cubic Hermite,
+# which is a bezier with handles at 1/3 of the sub-interval, so it maps 1:1
+# onto Houdini bezier() keys. A Hermite with matching end slopes reproduces a
+# parabola exactly, so bounces are exact; elastic is a close fit.
+
+def is_multi(spec):
+    """True if a preset spec is a multi-key spec (kind, mode, amp, count)."""
+    return isinstance(spec[0], str)
+
+
+def _clamp_multi(amp, count):
+    return min(max(float(amp), MULTI_AMP_RANGE[0]), MULTI_AMP_RANGE[1]), \
+        min(max(int(count), MULTI_COUNT_RANGE[0]), MULTI_COUNT_RANGE[1])
+
+
+def _bounce_out_points(amp, count):
+    """Fall from 0 onto a floor at 1, then `count` bounces of height amp**k."""
+    heights = [amp ** k for k in range(1, count + 1)]
+    halves = [1.0] + [math.sqrt(h) for h in heights]   # half-arc durations
+    scale = 1.0 / (halves[0] + 2.0 * sum(halves[1:]))
+
+    points = [(0.0, 0.0, 0.0, 0.0)]
+    t = halves[0] * scale
+    impact_in = 2.0 / (halves[0] * scale)              # 2h/d, h=1
+    for h, d in zip(heights, halves[1:]):
+        speed = 2.0 * h / (d * scale)
+        points.append((t, 1.0, impact_in, -speed))
+        t += d * scale
+        points.append((t, 1.0 - h, 0.0, 0.0))
+        t += d * scale
+        impact_in = speed
+    points.append((1.0, 1.0, impact_in, 0.0))
+    return points
+
+
+def _elastic_out_points(amp, count):
+    """f(t) = 1 - e^(-kt) cos(wt): `count` overshoots, first one about amp.
+
+    Keys sit at every crossing of 1 and every extremum. w = (count + 0.5)pi
+    puts the last crossing exactly on t = 1.
+    """
+    w = (count + 0.5) * math.pi
+    k = -math.log(amp) * w / math.pi
+
+    def f(t):
+        return 1.0 - math.exp(-k * t) * math.cos(w * t)
+
+    def df(t):
+        return math.exp(-k * t) * (k * math.cos(w * t) + w * math.sin(w * t))
+
+    times = [0.0]
+    phase = math.atan(k / w)
+    for j in range(1, count + 1):
+        times.append((j - 0.5) * math.pi / w)          # crossing
+        times.append((j * math.pi - phase) / w)        # extremum
+    times.append(1.0)
+    points = []
+    for t in times:
+        s = df(t)
+        points.append((t, f(t), s, s))
+    points[-1] = (1.0, 1.0, points[-1][2], 0.0)
+    return points
+
+
+def multikey_points(kind, mode, amp, count):
+    """Points for a multi-key preset. kind: bounce/elastic; mode: in/out/inout."""
+    amp, count = _clamp_multi(amp, count)
+    out = (_bounce_out_points if kind == "bounce" else _elastic_out_points)(amp, count)
+    if mode == "out":
+        return out
+    mirrored = [(1.0 - t, 1.0 - v, so, si) for t, v, si, so in reversed(out)]
+    if mode == "in":
+        return mirrored
+    first = [(t * 0.5, v * 0.5, si, so) for t, v, si, so in mirrored]
+    second = [(0.5 + t * 0.5, 0.5 + v * 0.5, si, so) for t, v, si, so in out]
+    mid = (0.5, 0.5, first[-1][2], second[0][3])
+    return first[:-1] + [mid] + second[1:]
+
+
+def eval_multikey(points, t):
+    """Evaluate the Hermite curve through points at t in 0..1."""
+    for (t0, v0, _, m0), (t1, v1, m1, _) in zip(points, points[1:]):
+        if t <= t1 or t1 >= 1.0:
+            h = t1 - t0
+            if h <= 0:
+                return v1
+            u = min(max((t - t0) / h, 0.0), 1.0)
+            u2, u3 = u * u, u * u * u
+            return ((2 * u3 - 3 * u2 + 1) * v0 + (u3 - 2 * u2 + u) * h * m0
+                    + (-2 * u3 + 3 * u2) * v1 + (u3 - u2) * h * m1)
+    return points[-1][1]
+
+
+def sample_spec(spec, steps=64):
+    """(x, y) samples of a bezier or multi-key spec, for drawing."""
+    if is_multi(spec):
+        points = multikey_points(*spec)
+        return [(i / float(steps), eval_multikey(points, i / float(steps)))
+                for i in range(steps + 1)]
+    return [bezier_point(spec, i / float(steps)) for i in range(steps + 1)]
 
 
 # ---------------------------------------------------------------------------
@@ -286,9 +448,126 @@ def _selected_segments():
             yield parm, sorted(spans), None
 
 
+# ---------------------------------------------------------------------------
+# Generated keys
+# ---------------------------------------------------------------------------
+#
+# Keys added by a multi-key preset are recorded in the node's user data as
+# {parm_name: [[f0, f1, [interior frames]], ...]}. A record counts only while
+# the keys strictly between f0 and f1 are exactly its interior frames, so
+# moved, added or deleted keys simply switch it off. Records are kept (capped)
+# rather than pruned, so an undo that brings old keys back revives its record.
+
+_GEN_KEY = "flow_ease_generated"
+_GEN_MAX = 32
+
+
+def _near(a, b):
+    return abs(a - b) < _FRAME_TOL
+
+
+def _gen_data(node):
+    try:
+        data = json.loads(node.userData(_GEN_KEY) or "{}")
+    except (ValueError, TypeError, hou.Error):
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
+def _generated_spans(parm):
+    """[(f0, f1, interior_frames)] for parm's generated segments still intact."""
+    records = _gen_data(parm.node()).get(parm.name(), [])
+    frames = sorted(k.frame() for k in parm.keyframes())
+    spans = []
+    for rec in records:
+        try:
+            f0, f1 = float(rec[0]), float(rec[1])
+            interior = sorted(float(f) for f in rec[2])
+        except (TypeError, ValueError, IndexError):
+            continue
+        if not interior or not any(_near(f, f0) for f in frames) \
+                or not any(_near(f, f1) for f in frames):
+            continue
+        between = [f for f in frames if f0 + _FRAME_TOL < f < f1 - _FRAME_TOL]
+        if len(between) == len(interior) and all(map(_near, between, interior)):
+            spans.append((f0, f1, between))
+    return spans
+
+
+def _record_generated(parm, f0, f1, interior):
+    node = parm.node()
+    data = _gen_data(node)
+    records = [r for r in data.get(parm.name(), [])
+               if not (isinstance(r, list) and len(r) == 3
+                       and r[0] == f0 and r[1] == f1 and r[2] == interior)]
+    records.append([f0, f1, interior])
+    data[parm.name()] = records[-_GEN_MAX:]
+    try:
+        node.setUserData(_GEN_KEY, json.dumps(data))
+    except hou.Error:
+        pass   # e.g. locked node: re-applying then needs both keys selected
+
+
+def _generated_interior(parm):
+    return [f for _, _, interior in _generated_spans(parm) for f in interior]
+
+
+def _clear_generated(parm, f0, f1):
+    """Delete the in-between keys of generated segments inside [f0, f1]."""
+    for g0, g1, interior in _generated_spans(parm):
+        if g0 >= f0 - _FRAME_TOL and g1 <= f1 + _FRAME_TOL:
+            for f in interior:
+                parm.deleteKeyframeAtFrame(f)
+
+
+def _resolve_generated(parm, spans, single):
+    """Map a selection touching generated keys onto whole generated segments.
+
+    A selected in-between key stands for its whole segment, and span ends that
+    fall on in-between keys are moved to the segment's ends. Returns
+    (spans, single) in the form _selected_segments yields.
+    """
+    records = _generated_spans(parm)
+    if not records:
+        return spans, single
+
+    def owner(f):
+        return next((r for r in records if any(_near(f, x) for x in r[2])), None)
+
+    if single is not None:
+        rec = owner(single)
+        return ([(rec[0], rec[1])], None) if rec else ([], single)
+    out = set()
+    for a, b in spans:
+        ra, rb = owner(a), owner(b)
+        if ra:
+            out.add((ra[0], ra[1]))
+            a = ra[0] if b <= ra[1] + _FRAME_TOL else ra[1]
+        if rb:
+            out.add((rb[0], rb[1]))
+            b = rb[1] if a >= rb[0] - _FRAME_TOL else rb[0]
+        if b - a > _FRAME_TOL:
+            out.add((a, b))
+    return sorted(out), None
+
+
+def _neighbour_keys(parm, frame):
+    """(prev, key, next) around frame, skipping generated in-between keys."""
+    skip = _generated_interior(parm)
+    keys = sorted((k for k in parm.keyframes()
+                   if not any(_near(k.frame(), f) for f in skip)),
+                  key=lambda k: k.frame())
+    idx = next((i for i, k in enumerate(keys) if _near(k.frame(), frame)), None)
+    if idx is None:
+        return None, None, None
+    return (keys[idx - 1] if idx > 0 else None, keys[idx],
+            keys[idx + 1] if idx + 1 < len(keys) else None)
+
+
 def apply_easing_to_segments(segments, bez, side=SIDE_BOTH):
     """Apply a bezier to explicit segments.
 
+    Generated in-between keys inside a segment are removed first.
     segments: iterable of (parm, [(start_frame, end_frame), ...]).
     Returns (segments_done, list_of_error_strings).
     """
@@ -296,6 +575,8 @@ def apply_easing_to_segments(segments, bez, side=SIDE_BOTH):
     errors = []
 
     for parm, spans in segments:
+        for f0, f1 in spans:
+            _clear_generated(parm, f0, f1)
         keys = {round(k.frame(), 6): k for k in parm.keyframes()}
 
         def find(frame):
@@ -350,16 +631,34 @@ def apply_easing_to_key(parm, frame, bez, side=SIDE_BOTH):
     The out handle takes the bezier's start handle over the key's outgoing
     segment, the in handle takes its end handle over the incoming segment.
     "Start key only" sets just the out handle, "End key only" just the in.
+    A neighbouring segment made by a multi-key preset is replaced whole by
+    the bezier, since its other end still has a bounce/elastic handle.
     Returns True if anything was set.
     """
-    keys = sorted(parm.keyframes(), key=lambda k: k.frame())
-    idx = next((i for i, k in enumerate(keys)
-                if abs(k.frame() - frame) < _FRAME_TOL), None)
-    if idx is None:
+    prev, key, nxt = _neighbour_keys(parm, frame)
+    if key is None:
         return False
-    key = keys[idx]
-    prev = keys[idx - 1] if idx > 0 else None
-    nxt = keys[idx + 1] if idx + 1 < len(keys) else None
+
+    generated = {(g0, g1) for g0, g1, _ in _generated_spans(parm)}
+
+    def gen_span(a, b):
+        return next((s for s in generated
+                     if _near(s[0], a.frame()) and _near(s[1], b.frame())), None)
+
+    whole = []
+    if side in (SIDE_BOTH, SIDE_START) and nxt is not None:
+        span = gen_span(key, nxt)
+        if span:
+            whole.append(span)
+            nxt = None
+    if side in (SIDE_BOTH, SIDE_END) and prev is not None:
+        span = gen_span(prev, key)
+        if span:
+            whole.append(span)
+            prev = None
+    if whole:
+        apply_easing_to_segments([(parm, whole)], bez, SIDE_BOTH)
+        _, key, _ = _neighbour_keys(parm, frame)   # re-read the updated key
 
     # Pin both sides first so a tied tangent can't drag the other side.
     in_tan, out_tan = _in_tangent(key), _out_tangent(key)
@@ -390,22 +689,124 @@ def apply_easing_to_key(parm, frame, bez, side=SIDE_BOTH):
 
     if changed:
         parm.setKeyframe(key)
-    return changed
+    return changed or bool(whole)
 
 
-def apply_easing(bez, side=SIDE_BOTH):
+def _handle(slope, width):
+    """(slope, accel) for a handle `width` seconds long."""
+    return slope, width * math.sqrt(1.0 + slope * slope)
+
+
+def apply_multikey_to_segments(segments, points):
+    """Replace each segment with the multi-key curve `points`.
+
+    Keys strictly inside a segment are deleted, then one key is added per
+    interior point. segments: iterable of (parm, [(start_frame, end_frame)]).
+    Returns (segments_done, list_of_error_strings).
+    """
+    done = 0
+    errors = []
+    for parm, spans in segments:
+        # Last span first: a span only touches keys inside it and its ends.
+        for f0, f1 in sorted(spans, reverse=True):
+            try:
+                keys = parm.keyframes()
+                k0 = next((k for k in keys if abs(k.frame() - f0) < _FRAME_TOL), None)
+                k1 = next((k for k in keys if abs(k.frame() - f1) < _FRAME_TOL), None)
+                if k0 is None or k1 is None:
+                    continue
+                dt = k1.time() - k0.time()
+                if dt <= 0:
+                    continue
+                dv = _in_value(k1) - k0.value()
+                rate = dv / dt
+
+                for k in keys:
+                    if k0.frame() + _FRAME_TOL < k.frame() < k1.frame() - _FRAME_TOL:
+                        parm.deleteKeyframeAtFrame(k.frame())
+
+                last = len(points) - 1
+                interior = []
+                for i, (t, v, s_in, s_out) in enumerate(points):
+                    w_in = (t - points[i - 1][0]) * dt / 3.0 if i > 0 else 0.0
+                    w_out = (points[i + 1][0] - t) * dt / 3.0 if i < last else 0.0
+                    if i == 0:
+                        key = k0
+                        in_tan = _in_tangent(key)
+                        if in_tan is not None:
+                            _set_in(key, *in_tan)
+                        _set_out(key, *_handle(s_out * rate, w_out))
+                        key.setExpression("bezier()", hou.exprLanguage.Hscript)
+                    elif i == last:
+                        key = k1
+                        out_tan = _out_tangent(key)
+                        if out_tan is not None:
+                            _set_out(key, *out_tan)
+                        _set_in(key, *_handle(s_in * rate, w_in))
+                    else:
+                        key = hou.Keyframe()
+                        key.setFrame(k0.frame() + t * (k1.frame() - k0.frame()))
+                        key.setValue(k0.value() + v * dv)
+                        key.setExpression("bezier()", hou.exprLanguage.Hscript)
+                        _set_out(key, *_handle(s_out * rate, w_out))
+                        _set_in(key, *_handle(s_in * rate, w_in))
+                        interior.append(key.frame())
+                    parm.setKeyframe(key)
+                # Read frames back: Houdini may round them when storing.
+                stored = [k.frame() for k in parm.keyframes()
+                          if any(_near(k.frame(), f) for f in interior)]
+                _record_generated(parm, k0.frame(), k1.frame(), sorted(stored))
+                done += 1
+            except hou.Error as e:
+                errors.append("%s: %s" % (parm.path(), e.instanceMessage()))
+    return done, errors
+
+
+def _single_key_span(parm, frame, mode):
+    """Segment a multi-key preset uses when only the key at frame is selected.
+
+    Out presets land on the key (incoming segment); In and In Out leave it
+    (outgoing segment). Falls back to the other side; None if neither exists.
+    Generated in-between keys are skipped, so re-applying replaces them.
+    """
+    prev, key, nxt = _neighbour_keys(parm, frame)
+    if key is None:
+        return None
+    f = key.frame()
+    incoming = (prev.frame(), f) if prev is not None else None
+    outgoing = (f, nxt.frame()) if nxt is not None else None
+    if mode == "out":
+        return incoming or outgoing
+    return outgoing or incoming
+
+
+def apply_easing(bez, side=SIDE_BOTH, multi=None):
     """Apply a bezier to the selected keyframes as one undo step.
 
+    multi: optional (kind, mode, amplitude, count); applies that multi-key
+    curve instead of bez, ignoring side.
     Returns (segments_done, keys_done, list_of_error_strings).
     """
     selection = list(_selected_segments())
     if not selection:
         return 0, 0, ["Select keys or segments in the Animation Editor."]
-    spans = [(parm, s) for parm, s, single in selection if single is None]
+    selection = [(parm,) + _resolve_generated(parm, s, single)
+                 for parm, s, single in selection]
+    spans = [(parm, s) for parm, s, single in selection if s]
     singles = [(parm, single) for parm, _, single in selection
                if single is not None]
     keys_done = 0
     errors = []
+    if multi is not None:
+        for parm, frame in singles:
+            span = _single_key_span(parm, frame, multi[1])
+            if span is None:
+                errors.append("%s: no neighbouring key to ease towards." % parm.path())
+            else:
+                spans.append((parm, [span]))
+        with hou.undos.group("Flow Ease"):
+            done, more = apply_multikey_to_segments(spans, multikey_points(*multi))
+        return done, 0, errors + more
     with hou.undos.group("Flow Ease"):
         done, errors = apply_easing_to_segments(spans, bez, side)
         for parm, frame in singles:
@@ -453,20 +854,21 @@ def read_easing_from_selection():
 # Drawing
 # ---------------------------------------------------------------------------
 
-def _curve_path(bez, to_screen, steps=64):
+def _curve_path(samples, to_screen):
     path = QtGui.QPainterPath()
-    path.moveTo(to_screen(0.0, 0.0))
-    for i in range(1, steps + 1):
-        x, y = bezier_point(bez, i / float(steps))
+    path.moveTo(to_screen(*samples[0]))
+    for x, y in samples[1:]:
         path.lineTo(to_screen(x, y))
     return path
 
 
-def make_thumbnail(bez, size=56):
+def make_thumbnail(spec, size=56):
+    """Thumbnail of a bezier or multi-key spec."""
+    samples = sample_spec(spec, 48)
     pixmap = QtGui.QPixmap(size, size)
     pixmap.fill(QtGui.QColor(38, 38, 38))
-    lo = min(0.0, bez[1], bez[3])
-    hi = max(1.0, bez[1], bez[3])
+    lo = min(0.0, min(y for _, y in samples))
+    hi = max(1.0, max(y for _, y in samples))
     pad = 7
 
     def to_screen(x, y):
@@ -480,7 +882,7 @@ def make_thumbnail(bez, size=56):
     p.drawLine(to_screen(0, 0), to_screen(1, 0))
     p.drawLine(to_screen(0, 1), to_screen(1, 1))
     p.setPen(QtGui.QPen(QtGui.QColor(255, 170, 60), 2))
-    p.drawPath(_curve_path(bez, to_screen, 32))
+    p.drawPath(_curve_path(samples, to_screen))
     p.end()
     return pixmap
 
@@ -495,6 +897,7 @@ class CurveEditor(QtWidgets.QWidget):
     def __init__(self, parent=None):
         super().__init__(parent)
         self._bez = (0.65, 0.0, 0.35, 1.0)
+        self._preview = None   # multi-key samples; shown instead of the bezier
         self._drag = None
         self._lo, self._hi = -0.25, 1.25
         self.setMinimumSize(180, 180)
@@ -513,10 +916,20 @@ class CurveEditor(QtWidgets.QWidget):
         if emit:
             self.changed.emit(self._bez)
 
+    def set_preview(self, spec):
+        """Show a multi-key spec (read-only), or None to edit the bezier again."""
+        self._preview = sample_spec(spec, 200) if spec is not None else None
+        self._drag = None
+        self._fit_range()
+        self.update()
+
     def _fit_range(self):
-        y1, y2 = self._bez[1], self._bez[3]
-        self._lo = min(-0.25, y1 - 0.15, y2 - 0.15)
-        self._hi = max(1.25, y1 + 0.15, y2 + 0.15)
+        if self._preview is not None:
+            ys = [y for _, y in self._preview]
+        else:
+            ys = [self._bez[1], self._bez[3]]
+        self._lo = min(-0.25, min(ys) - 0.15)
+        self._hi = max(1.25, max(ys) + 0.15)
 
     def _frame(self):
         m = 14
@@ -559,24 +972,31 @@ class CurveEditor(QtWidgets.QWidget):
         p0, p1 = self._to_screen(0, 0), self._to_screen(x1, y1)
         p2, p3 = self._to_screen(x2, y2), self._to_screen(1, 1)
 
-        p.setPen(QtGui.QPen(QtGui.QColor(140, 140, 140), 1, QtCore.Qt.DashLine))
-        p.drawLine(p0, p1)
-        p.drawLine(p3, p2)
+        if self._preview is not None:
+            p.setPen(QtGui.QPen(QtGui.QColor(255, 170, 60), 2.5))
+            p.drawPath(_curve_path(self._preview, self._to_screen))
+            p.setPen(QtCore.Qt.NoPen)
+        else:
+            p.setPen(QtGui.QPen(QtGui.QColor(140, 140, 140), 1, QtCore.Qt.DashLine))
+            p.drawLine(p0, p1)
+            p.drawLine(p3, p2)
 
-        p.setPen(QtGui.QPen(QtGui.QColor(255, 170, 60), 2.5))
-        p.drawPath(_curve_path(self._bez, self._to_screen))
+            p.setPen(QtGui.QPen(QtGui.QColor(255, 170, 60), 2.5))
+            p.drawPath(_curve_path(sample_spec(self._bez), self._to_screen))
 
-        p.setPen(QtCore.Qt.NoPen)
-        for pt, color in ((p1, QtGui.QColor(90, 180, 255)),
-                          (p2, QtGui.QColor(255, 110, 140))):
-            p.setBrush(color)
-            p.drawEllipse(pt, self.HANDLE_R, self.HANDLE_R)
+            p.setPen(QtCore.Qt.NoPen)
+            for pt, color in ((p1, QtGui.QColor(90, 180, 255)),
+                              (p2, QtGui.QColor(255, 110, 140))):
+                p.setBrush(color)
+                p.drawEllipse(pt, self.HANDLE_R, self.HANDLE_R)
         p.setBrush(QtGui.QColor(220, 220, 220))
         for pt in (p0, p3):
             p.drawEllipse(pt, 3.5, 3.5)
         p.end()
 
     def _hit(self, pos):
+        if self._preview is not None:
+            return None
         x1, y1, x2, y2 = self._bez
         best, best_d = None, (self.HANDLE_R + 6) ** 2
         for idx, (x, y) in enumerate(((x1, y1), (x2, y2))):
@@ -645,11 +1065,36 @@ class FlowPanel(QtWidgets.QWidget):
             spin_row.addWidget(spin, 1)
             self.spins.append(spin)
 
+        # Parameters of the current multi-key preset (bounce/elastic).
+        self._multi = None   # (kind, mode) while a multi-key preset is loaded
+        self.amp_spin = QtWidgets.QDoubleSpinBox()
+        self.amp_spin.setDecimals(2)
+        self.amp_spin.setSingleStep(0.05)
+        self.amp_spin.setRange(*MULTI_AMP_RANGE)
+        self.amp_spin.setToolTip(
+            "Bounce: height of the first bounce, as a fraction of the move.\n"
+            "Each later bounce is this fraction of the one before.\n"
+            "Elastic: damping. Higher values make larger overshoots that "
+            "die out more slowly.")
+        self.count_spin = QtWidgets.QSpinBox()
+        self.count_spin.setRange(*MULTI_COUNT_RANGE)
+        self.count_spin.setToolTip("Number of bounces or overshoots.")
+        self.amp_spin.valueChanged.connect(self._on_multi_changed)
+        self.count_spin.valueChanged.connect(self._on_multi_changed)
+        self.multi_row = QtWidgets.QWidget()
+        multi_layout = QtWidgets.QHBoxLayout(self.multi_row)
+        multi_layout.setContentsMargins(0, 0, 0, 0)
+        multi_layout.addWidget(QtWidgets.QLabel("Amplitude"))
+        multi_layout.addWidget(self.amp_spin, 1)
+        multi_layout.addWidget(QtWidgets.QLabel("Count"))
+        multi_layout.addWidget(self.count_spin, 1)
+        self.multi_row.setVisible(False)
+
         self.category = QtWidgets.QComboBox()
         self.category.addItems(CATEGORIES)
         self.category.currentTextChanged.connect(self._populate)
 
-        self.apply_on_click = QtWidgets.QCheckBox("Apply on click")
+        self.apply_on_click = QtWidgets.QCheckBox("Auto Apply")
         self.apply_on_click.setChecked(True)
         self.apply_on_click.setToolTip(
             "Apply a preset to the selected keys as soon as it's clicked.\n"
@@ -709,6 +1154,7 @@ class FlowPanel(QtWidgets.QWidget):
         top_layout.setContentsMargins(0, 0, 0, 0)
         top_layout.addWidget(self.editor, 1)
         top_layout.addLayout(spin_row)
+        top_layout.addWidget(self.multi_row)
         bottom = QtWidgets.QWidget()
         bottom_layout = QtWidgets.QVBoxLayout(bottom)
         bottom_layout.setContentsMargins(0, 0, 0, 0)
@@ -735,19 +1181,29 @@ class FlowPanel(QtWidgets.QWidget):
         self.preset_list.clear()
         entries = []
         if cat != "Custom":
-            entries += [(n, b, False) for c, n, b in BUILTIN_PRESETS
+            entries += [(n, b, False) for c, n, b in BUILTIN_PRESETS + MULTI_PRESETS
                         if cat == "All" or c == cat]
         if cat in ("All", "Custom"):
             entries += [(n, b, True) for n, b in self._user_presets]
-        for name, bez, custom in entries:
-            item = QtWidgets.QListWidgetItem(QtGui.QIcon(make_thumbnail(bez)), name)
-            item.setData(_ROLE_BEZ, bez)
+        for name, spec, custom in entries:
+            item = QtWidgets.QListWidgetItem(QtGui.QIcon(make_thumbnail(spec)), name)
+            item.setData(_ROLE_BEZ, list(spec))
             item.setData(_ROLE_CUSTOM, custom)
-            item.setToolTip("%s\ncubic-bezier(%s)" % (name, ", ".join("%g" % v for v in bez)))
+            if is_multi(spec):
+                tip = ("%s\n%s %s, amplitude %g, count %d\n"
+                       "Adds keys inside the segment and replaces any keys "
+                       "already there." % ((name,) + tuple(spec)))
+            else:
+                tip = "%s\ncubic-bezier(%s)" % (name, ", ".join("%g" % v for v in spec))
+            item.setToolTip(tip)
             self.preset_list.addItem(item)
 
     def _on_preset_clicked(self, item):
-        self._load(item.data(_ROLE_BEZ))
+        spec = tuple(item.data(_ROLE_BEZ))
+        if is_multi(spec):
+            self._load_multi(spec)
+        else:
+            self._load(spec)
         if self.apply_on_click.isChecked():
             self._apply_current(label=item.text())
 
@@ -760,9 +1216,13 @@ class FlowPanel(QtWidgets.QWidget):
         name = name.strip()
         if not ok or not name:
             return
-        bez = tuple(round(v, 4) for v in self.editor.bezier())
+        spec = self._current_multi()
+        if spec is not None:
+            spec = spec[:2] + (round(spec[2], 4), spec[3])
+        else:
+            spec = tuple(round(v, 4) for v in self.editor.bezier())
         self._user_presets = [(n, b) for n, b in self._user_presets if n != name]
-        self._user_presets.append((name, bez))
+        self._user_presets.append((name, spec))
         try:
             save_user_presets(self._user_presets)
         except OSError as e:
@@ -789,8 +1249,35 @@ class FlowPanel(QtWidgets.QWidget):
     # -- editor <-> spins ---------------------------------------------------
 
     def _load(self, bez):
+        self._set_multi_mode(None)
         self.editor.set_bezier(bez)
         self._sync_spins(bez)
+
+    def _load_multi(self, spec):
+        kind, mode, amp, count = spec
+        for spin, value in ((self.amp_spin, amp), (self.count_spin, count)):
+            spin.blockSignals(True)
+            spin.setValue(value)
+            spin.blockSignals(False)
+        self._set_multi_mode((kind, mode))
+
+    def _set_multi_mode(self, kind_mode):
+        """Enter multi-key mode with (kind, mode), or leave it with None."""
+        self._multi = kind_mode
+        on = kind_mode is not None
+        self.multi_row.setVisible(on)
+        for spin in self.spins:
+            spin.setEnabled(not on)
+        self.side.setEnabled(not on)
+        self.editor.set_preview(self._current_multi())
+
+    def _current_multi(self):
+        if self._multi is None:
+            return None
+        return self._multi + (self.amp_spin.value(), self.count_spin.value())
+
+    def _on_multi_changed(self, *_):
+        self.editor.set_preview(self._current_multi())
 
     def _sync_spins(self, bez):
         for spin, v in zip(self.spins, bez):
@@ -809,7 +1296,8 @@ class FlowPanel(QtWidgets.QWidget):
     def _apply_current(self, *_, label=None):
         bez = self.editor.bezier()
         try:
-            done, keys_done, errors = apply_easing(bez, self.side.currentText())
+            done, keys_done, errors = apply_easing(
+                bez, self.side.currentText(), multi=self._current_multi())
         except hou.Error as e:
             self._set_status(e.instanceMessage(), error=True)
             return
