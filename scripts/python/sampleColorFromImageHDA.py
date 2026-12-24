@@ -1,6 +1,7 @@
-"""Logic for the AX_sample_color_from_image HDA.
+"""Logic for the AX_sample_color_from_image and
+AX_POP_sample_color_from_image HDAs.
 
-The HDA only stores the UI. Parm callbacks call sample_image_colors_to_ramp(),
+The HDAs store the UI. Parm callbacks call sample_image_colors_to_ramp(),
 the Preview button calls show_image_preview_with_markers(). Both use
 sample_colors() so the preview markers are the exact pixels written to the ramp.
 """
