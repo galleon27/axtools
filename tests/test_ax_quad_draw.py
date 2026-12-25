@@ -638,12 +638,6 @@ class Contours(Base):
         self.assertEqual(m.faces, before)
 
 
-class Strips(Base):
-    def test_rails_are_square_to_the_line(self):
-        left, right = mesh.strip_rails([(0, 0, 0), (4, 0, 0)], [UP, UP], 2.0, 4)
-        self.assertEqual(left, [(float(x), 1.0, 0.0) for x in range(5)])
-        self.assertEqual(right, [(float(x), -1.0, 0.0) for x in range(5)])
-
 
 if __name__ == "__main__":
     unittest.main()

@@ -74,8 +74,8 @@ def dev_reload():
     """Reload the submodules after editing them and register the state again, which updates its
     menu and hotkeys. Leave the state first."""
     import importlib
-    from . import mesh, project, store, pick, cut, selection, contour, strip, state
-    for module in (mesh, project, store, pick, cut, selection, contour, strip, state):
+    from . import mesh, project, store, pick, cut, selection, contour, strokes, state
+    for module in (mesh, project, store, pick, cut, selection, contour, strokes, state):
         importlib.reload(module)
     node_type = hou.nodeType(hou.sopNodeTypeCategory(), "AX_quad_draw")
     if hou.isUIAvailable() and node_type is not None:

@@ -154,31 +154,6 @@ def clip_line(line, closed, axis, value):
     return [(p, False) for p in pieces if len(p) > 1]
 
 
-def strip_rails(line, normals, width, count):
-    """(left, right) positions of a strip of `count` quads centred on a polyline.
-
-    `normals` are the surface normals at the line's points, and the strip lies across them.
-    """
-    at = [0.0]
-    for a, b in zip(line, line[1:]):
-        at.append(at[-1] + length(sub(b, a)))
-    centre, up, k = [], [], 1
-    for i in range(count + 1):
-        goal = at[-1] * i / count
-        while k < len(at) - 1 and at[k] < goal:
-            k += 1
-        t = min(max((goal - at[k - 1]) / max(at[k] - at[k - 1], 1e-18), 0.0), 1.0)
-        centre.append(lerp(line[k - 1], line[k], t))
-        up.append(normalize(lerp(normals[k - 1], normals[k], t)))
-    left, right = [], []
-    for i, p in enumerate(centre):
-        along = sub(centre[min(i + 1, count)], centre[max(i - 1, 0)])
-        side = mul(normalize(cross(up[i], along)), width * 0.5)
-        left.append(add(p, side))
-        right.append(sub(p, side))
-    return left, right
-
-
 class QuadMesh:
     def __init__(self, points=(), faces=()):
         self.points = {i: tuple(p) for i, p in enumerate(points)}

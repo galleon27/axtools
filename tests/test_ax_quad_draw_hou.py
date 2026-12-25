@@ -10,6 +10,7 @@ operation each input triggers. Drawing, key capture and feel need the Houdini GU
 """
 import os
 import sys
+from math import cos, pi, sin
 import tempfile
 import unittest
 
@@ -1500,60 +1501,62 @@ class ContourTests(StateBase):
         self.assertEqual(self.counts_stored(), (24, 12))
 
 
-class StripTests(StateBase):
-    """The reference is the XY plane of Base. The default radius gives a width of 0.8."""
+class StrokeTests(StateBase):
+    """The reference is the XY plane of Base."""
 
     def setUp(self):
         super().setUp()
-        self.menu("mode_strip")
 
-    def line(self, x0, x1, y=0.0):
-        self.drag(*[(x0 + (x1 - x0) * i / 20.0, y) for i in range(21)])
+    def line(self, a, b):
+        self.drag(*[(a[0] + (b[0] - a[0]) * i / 20.0, a[1] + (b[1] - a[1]) * i / 20.0)
+                    for i in range(21)], ctrl=True)
+
+    def circle(self, radius):
+        self.drag(*[(radius * cos(2 * pi * i / 40), radius * sin(2 * pi * i / 40))
+                    for i in range(41)], ctrl=True)
 
     def counts_stored(self):
         mesh = self.stored()
         return len(mesh.points), len(mesh.faces)
 
-    def test_stroke_makes_square_quads_facing_up(self):
+    def test_grows_from_a_border_and_rows_adjust(self):
+        self.give(grid_mesh(2, 2))
         before = self.undo_count()
-        self.line(0.0, 4.0)
-        self.assertEqual(self.counts_stored(), (12, 5))
+        self.line((3.0, 0.0), (3.0, 2.0))
+        self.assertEqual(self.counts_stored(), (12, 6))
         self.assertEqual(self.undo_count(), before + 1)
-        mesh = self.stored()
-        self.assertTrue(all(mesh.face_normal(f)[2] > 0.9 for f in mesh.faces))
-        ys = sorted({round(p[1], 3) for p in mesh.points.values()})
-        self.assertEqual(ys, [-0.4, 0.4])
-        hou.undos.performUndo()
-        self.assertEqual(self.counts_stored(), (0, 0))
-
-    def test_wheel_adjusts_count_and_width(self):
-        self.line(0.0, 4.0)
+        self.assertTrue(all(self.stored().face_normal(f)[2] > 0.9 for f in self.stored().faces))
         self.assertTrue(self.wheel(1, ctrl=True))
-        self.assertEqual(self.counts_stored(), (14, 6))
-        self.assertTrue(self.wheel(1, shift=True))
-        self.assertEqual(self.counts_stored(), (14, 6))
-        self.assertAlmostEqual(max(p[1] for p in self.stored().points.values()), 0.44, places=3)
-        self.assertEqual(self.node.parm("strip_radius").eval(), 44)
+        self.assertEqual(self.counts_stored(), (15, 8))
 
-    def test_continues_from_a_border_edge(self):
-        self.give(grid_mesh(1, 1))
-        self.line(1.0, 4.0, 0.5)
-        self.assertEqual(self.counts_stored(), (10, 4))
-        self.assertTrue(self.stored()._valid(self.stored().faces))
-        self.assertEqual(len(self.at(1, 0)), 1)
-        self.assertEqual(len(self.at(1, 1)), 1)
+    def test_ctrl_drag_on_an_edge_still_inserts_a_loop(self):
+        self.give(grid_mesh(2, 2))
+        self.drag((0.5, 0.0), (0.6, 0.0), ctrl=True)
+        self.assertEqual(self.counts_stored(), (12, 6))
+        self.assertIsNone(self.state.stroke.latest)
 
-    def test_click_makes_nothing(self):
-        self.click((0.0, 0.0))
+    def test_escape_ends_row_adjustment(self):
+        self.give(grid_mesh(2, 2))
+        self.line((3.0, 0.0), (3.0, 2.0))
+        event = FakeEvent((0, 0), None, key="Esc")
+        self.assertTrue(self.state.onKeyEvent({"node": self.node, "ui_event": event}))
+        self.assertIsNone(self.state.stroke.latest)
+
+    def test_two_lines_make_a_patch(self):
+        self.line((0.0, 0.0), (3.0, 0.0))
         self.assertEqual(self.counts_stored(), (0, 0))
+        self.line((3.0, 1.2), (0.0, 1.2))
+        self.assertEqual(self.counts_stored(), (18, 10))
+        self.assertTrue(all(self.stored().face_normal(f)[2] > 0.9 for f in self.stored().faces))
 
-    def test_stroke_stops_at_the_mirror_plane(self):
-        self.node.parm("symmetry").set(1)
-        self.line(3.0, -3.0)
-        xs = [p[0] for p in self.stored().points.values()]
-        self.assertAlmostEqual(min(xs), 0.0, places=4)
-        self.assertAlmostEqual(max(xs), 3.0, places=4)
+    def test_preview_before_the_first_step_can_be_drawn(self):
+        self.hover((0.0, 0.0), ctrl=True)
+        for reason in (hou.uiEventReason.Start, hou.uiEventReason.Active):
+            self.mouse((0.0, 0.0), reason, left=True, ctrl=True)
+            state.Overlay._shapes(polygons=self.overlay.hover.lines)
 
-
-if __name__ == "__main__":
-    unittest.main()
+    def test_two_rings_make_a_band(self):
+        self.circle(1.0)
+        self.assertEqual(self.counts_stored(), (0, 0))
+        self.circle(2.0)
+        self.assertEqual(self.counts_stored(), (30, 20))
