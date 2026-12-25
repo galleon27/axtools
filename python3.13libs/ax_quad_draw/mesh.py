@@ -80,6 +80,80 @@ def _inside_convex(poly, p):
     return True
 
 
+def line_length(line, closed=False):
+    pairs = face_edges(line) if closed else zip(line, line[1:])
+    return sum(length(sub(b, a)) for a, b in pairs)
+
+
+def centroid(line):
+    return mul(tuple(sum(c) for c in zip(*line)), 1.0 / len(line))
+
+
+def resample(line, closed, count, phase=0.0):
+    """Points spread evenly by arc length over a polyline cut into `count` segments.
+
+    A closed line gives `count` points, shifted along it by `phase` segments. An open line gives
+    `count` + 1 points, ends included.
+    """
+    path = list(line) + ([line[0]] if closed else [])
+    at = [0.0]
+    for a, b in zip(path, path[1:]):
+        at.append(at[-1] + length(sub(b, a)))
+    out, k = [], 1
+    goals = [at[-1] * (i + (phase % 1.0 if closed else 0.0)) / count
+             for i in range(count if closed else count + 1)]
+    for goal in goals:
+        while k < len(at) - 1 and at[k] < goal:
+            k += 1
+        t = (goal - at[k - 1]) / max(at[k] - at[k - 1], 1e-18)
+        out.append(lerp(path[k - 1], path[k], min(max(t, 0.0), 1.0)))
+    return out
+
+
+def match_rings(a, b, closed):
+    """(order, score) pairing two rings of equal size: b[order[i]] goes with a[i].
+
+    The rings are compared around their centres, so the distance between them doesn't count.
+    """
+    n = len(a)
+    ca, cb = centroid(a), centroid(b)
+    a, b = [sub(p, ca) for p in a], [sub(p, cb) for p in b]
+    orders = [[(offset + step * i) % n for i in range(n)]
+              for offset in range(n) for step in (1, -1)] if closed else [
+                  list(range(n)), list(range(n - 1, -1, -1))]
+
+    def score(order):
+        return sum(length(sub(a[i], b[j])) ** 2 for i, j in enumerate(order))
+    best = min(orders, key=score)
+    return best, score(best)
+
+
+def clip_line(line, closed, axis, value):
+    """Pieces of a polyline on the positive side of an axis plane, as (positions, closed)."""
+    if all(p[axis] >= value for p in line):
+        return [(list(line), closed)]
+    if closed:
+        first = next(i for i, p in enumerate(line) if p[axis] < value)
+        line = list(line[first:]) + list(line[:first + 1])
+    pieces, piece = [], []
+    for i, p in enumerate(line):
+        inside = p[axis] >= value
+        if i and inside != (line[i - 1][axis] >= value):
+            a = line[i - 1]
+            cross_at = list(lerp(a, p, (value - a[axis]) / (p[axis] - a[axis])))
+            cross_at[axis] = value
+            piece.append(tuple(cross_at))
+            if not inside:
+                pieces.append(piece)
+                piece = []
+        if inside:
+            piece.append(p)
+    pieces.append(piece)
+    # A point lying on the plane is also where the line crosses it; keep it once.
+    pieces = [[p for i, p in enumerate(piece) if not i or p != piece[i - 1]] for piece in pieces]
+    return [(p, False) for p in pieces if len(p) > 1]
+
+
 class QuadMesh:
     def __init__(self, points=(), faces=()):
         self.points = {i: tuple(p) for i, p in enumerate(points)}
@@ -220,6 +294,19 @@ class QuadMesh:
         faces = dict(self.faces)
         fid = self._new_face(faces, face)
         return fid if self._commit(faces) else None
+
+    def bridge(self, a, b, closed, normal=None):
+        """Join two equally long runs of points with a band of quads. False if refused, which
+        leaves the mesh as it was. `normal` winds the band when it touches no other face."""
+        faces, following = dict(self.faces), self._next_face
+        count = len(a)
+        for i in range(count if closed else count - 1):
+            j = (i + 1) % count
+            if self.add_face((a[i], a[j], b[j], b[i]), normal) is None:
+                self.faces, self._next_face = faces, following
+                self._touch()
+                return False
+        return True
 
     def move(self, positions):
         """positions: point id -> new position. Topology and adjacency are unchanged."""

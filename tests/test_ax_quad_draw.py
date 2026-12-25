@@ -604,5 +604,40 @@ class SelectionEdits(Base):
         self.assertFalse(grid(2, 1).dissolve_edges([(0, 1)]))
 
 
+class Contours(Base):
+    SQUARE = [(0, 0, 0), (1, 0, 0), (1, 1, 0), (0, 1, 0)]
+
+    def test_resample(self):
+        closed = mesh.resample(self.SQUARE, True, 8)
+        self.assertEqual(len(closed), 8)
+        self.assertEqual(closed[1], (0.5, 0.0, 0.0))
+        self.assertEqual(mesh.resample(self.SQUARE, True, 4, 0.5)[0], (0.5, 0.0, 0.0))
+        self.assertEqual(mesh.resample([(0, 0, 0), (3, 0, 0)], False, 3),
+                         [(0, 0, 0), (1, 0, 0), (2, 0, 0), (3, 0, 0)])
+
+    def test_match_rings_undoes_offset_and_direction(self):
+        other = [(x, y, 5) for x, y, _ in (self.SQUARE[i] for i in (2, 1, 0, 3))]
+        order, score = mesh.match_rings(self.SQUARE, other, True)
+        self.assertEqual([other[i][:2] for i in order], [p[:2] for p in self.SQUARE])
+        self.assertAlmostEqual(score, 0.0)
+
+    def test_clip_closed_line(self):
+        diamond = [(1, 0, 0), (0, 1, 0), (-1, 0, 0), (0, -1, 0)]
+        (piece, closed), = mesh.clip_line(diamond, True, 0, 0.0)
+        self.assertFalse(closed)
+        self.assertEqual(piece, [(0, -1, 0), (1, 0, 0), (0, 1, 0)])
+        self.assertEqual(mesh.clip_line(diamond, True, 0, -2.0), [(diamond, True)])
+
+    def test_bridge_and_refusal(self):
+        m = QuadMesh([(x, y, z) for z in (0, 1) for x, y, _ in self.SQUARE])
+        self.assertTrue(m.bridge([0, 1, 2, 3], [4, 5, 6, 7], True, (0, -1, 0)))
+        self.assertEqual(len(m.faces), 4)
+        self.assertSound(m)
+        before = dict(m.faces)
+        self.assertFalse(m.bridge([0, 1, 2, 3], [4, 5, 6, 7], True))
+        self.assertEqual(m.faces, before)
+
+
+
 if __name__ == "__main__":
     unittest.main()

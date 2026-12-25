@@ -10,34 +10,39 @@ import viewerstate.utils as su
 
 from . import mesh as qm
 from . import project, store
+from .contour import ContourTool
 from .cut import CutTool, Ray
 from .pick import Picker
 from .selection import ACTIONS, SelectTool
+from .strokes import StrokeTool
 
 DRAG_PIXELS = 4        # a press that moves less than this counts as a click
 EXTEND_KEY = "b"  # Tab and D are taken by the node menu and Display Options
 LOOP_KEY = "a"    # Houdini's own key for loop selection
 
-MODES = ("draw", "cut", "select")
-MODE_LABELS = {"draw": "Quad Draw", "cut": "Multi-Cut", "select": "Select"}
+MODES = ("draw", "cut", "select", "contour")
+MODE_LABELS = {"draw": "Quad Draw", "cut": "Multi-Cut", "select": "Select",
+               "contour": "Contours"}
 MAX_LOOPS = 20
 ACCEPT_HOTKEY = "h.pane.gview.accept"  # Enter, as in the Curve state
 
 # Lines at the bottom of the viewport, in grey. The blue line below them is State._prompt().
 HINTS = {
-    "draw": "Hold B to extend an edge (LMB) or a border loop (MMB).\n"
-            "Press G for Multi-Cut or H to select.",
+    "draw": "Hold B to extend an edge (LMB) or a border loop (MMB). Ctrl-drag to draw strokes.\n"
+            "Press G for Multi-Cut, H to select or J for Contours.",
     "cut": "Hold Shift to snap along an edge, or Ctrl to insert edge loops.\n"
            "Press Backspace to remove the last cut point or Esc to discard the cut.",
     "select": "Hold A to select full (MMB) or partial (LMB) loops.\n"
               "Double-LMB click to select an edge or face loop or double-MMB click to ring select edges.",
+    "contour": "Drag a line across the reference to ring it, then another to bridge them.\n"
+               "Ctrl + mouse wheel sets the segments, Shift + mouse wheel rotates the last ring.",
 }
 
 HUD = {
     "title": "AX Quad Draw",
     "icon": "custom_hda_icon",
     "rows": [
-        {"id": "mode", "label": "Mode", "key": "F / G / H", "value": "Quad Draw"},
+        {"id": "mode", "label": "Mode", "key": "F / G / H / J", "value": "Quad Draw"},
         {"id": "mode_g", "type": "choicegraph", "count": len(MODES), "value": 0},
         {"type": "divider"},
         # No "current" here: Houdini reads it before the rows exist. _update_hud sets the page.
@@ -50,6 +55,8 @@ HUD = {
                 {"label": "Relax brush size", "key": "Shift mouse_wheel"},
                 {"label": "Insert edge loop", "key": "Ctrl LMB"},
                 {"label": "Insert centred edge loop", "key": "Ctrl MMB"},
+                {"label": "Draw a stroke (start off edges)", "key": "Ctrl LMB drag"},
+                {"label": "Rows of the last stroke grid", "key": "Ctrl mouse_wheel"},
                 {"id": "draw_loops", "label": "Number of loops", "key": "Ctrl mouse_wheel",
                  "value": "1"},
                 {"label": "Delete", "key": "Ctrl Shift LMB"},
@@ -85,6 +92,12 @@ HUD = {
                 {"label": "Straighten", "key": "Shift S"},
                 {"label": "Delete selected", "key": "Del"},
                 {"label": "Clear selection", "key": "MMB / Esc"},
+            ]},
+            {"id": "contour", "type": "group", "rows": [
+                {"label": "Add ring across the surface", "key": "LMB drag"},
+                {"label": "Number of segments", "key": "Ctrl mouse_wheel"},
+                {"label": "Rotate last ring", "key": "Shift mouse_wheel"},
+                {"label": "Discard unjoined ring", "key": "Esc"},
             ]},
         ]},
     ],
@@ -218,6 +231,9 @@ class State:
         self.shown_loops = None   # loop count in the HUD
         self.cut = CutTool(self)
         self.select = SelectTool(self)
+        self.contour = ContourTool(self)
+        self.stroke = StrokeTool(self)
+        self.tools = self.contour, self.stroke
         self._reset_gesture()
 
     # ---- lifecycle -------------------------------------------------------------------------
@@ -229,6 +245,7 @@ class State:
         self.notice = False
         self.shown_hint = self.shown_prompt = None
         self.cut.discard()
+        self._discard_tools()
         if self.node.input(1) is not None and not store.load(self.node).points:
             try:
                 store.load_from_input(self.node)
@@ -260,6 +277,8 @@ class State:
         self.cut.drop_press()
         self.select.drop_press()
         self.select.loop_released()
+        for tool in self.tools:
+            tool.drop_press()
         self.extend_key = self.loop_key = False
         if self.mode == "cut":
             self.cut.show()
@@ -271,8 +290,13 @@ class State:
         self._cancel()
         self.cut.discard()
         self.select.clear()
+        self._discard_tools()
         self.overlay.show(False)
         self.scene_viewer.clearPromptMessage()
+
+    def _discard_tools(self):
+        for tool in self.tools:
+            tool.discard()
 
     def onDraw(self, kwargs):
         self.overlay.draw(kwargs["draw_handle"])
@@ -298,6 +322,7 @@ class State:
             self.cut.apply()
             self.cut.discard()
         self.select.clear()
+        self._discard_tools()
         self.mode = mode
         self.notice = False
         self.extend_key = self.loop_key = False
@@ -348,6 +373,12 @@ class State:
             if self.select:
                 return "Middle-click to clear selection."
             return "Click points, edges or faces to select them, or drag a box."
+        if self.mode == "contour":
+            if self.contour.pending is not None:
+                return "Drag a second line across the reference to bridge to this ring."
+            return "Drag a line across the reference."
+        if self.stroke.pending is not None:
+            return "Ctrl-drag a second stroke to join to this one, or press Esc."
         return "Click to place dots, then Shift-click between them to fill a quad."
 
     def _refresh(self):
@@ -381,6 +412,7 @@ class State:
         self.picker = Picker(mesh)
         self.cut.discard()  # its anchors refer to the previous mesh
         self.select.clear()
+        self._discard_tools()
         self.overlay.set_mesh(mesh)
 
     # ---- options ---------------------------------------------------------------------------
@@ -637,6 +669,20 @@ class State:
             self._refresh()
             return True
 
+        if self.mode == "contour":
+            origin, direction = ui_event.ray()
+            ray = Ray(tuple(origin), qm.normalize(tuple(direction)), screen)
+            click = reason == hou.uiEventReason.Picked
+            released = not left or reason in (hou.uiEventReason.Changed,
+                                              hou.uiEventReason.Picked)
+            self.contour.mouse(ray, left, click, released)
+            self._refresh()
+            return True
+
+        if self.mode == "draw" and self._stroke_event(ui_event, cursor, screen):
+            self._refresh()
+            return True
+
         self.snap = False
         if self.mode == "cut":
             if self.action is None and not (ctrl and self.cut.pressed is None):
@@ -684,6 +730,23 @@ class State:
         self._refresh()
         return True
 
+    def _stroke_event(self, ui_event, cursor, screen):
+        """Ctrl-drag that starts away from any edge draws a stroke; on an edge, Ctrl inserts a
+        loop. True if the event belongs to a stroke."""
+        device = ui_event.device()
+        reason = ui_event.reason()
+        click = reason == hou.uiEventReason.Picked
+        left = device.isLeftButton()
+        if self.stroke.stroke is None:
+            starts = (self.action is None and left and not click and cursor is not None
+                      and device.isCtrlKey() and not device.isShiftKey()
+                      and not self.extend_key and not self._edge(cursor))
+            if not starts:
+                return False
+        released = not left or click or reason == hou.uiEventReason.Changed
+        self.stroke.mouse(cursor, screen, left, click, released)
+        return True
+
     def onMouseDoubleClickEvent(self, kwargs):
         """Called after onMouseEvent has handled the clicks. This event has no valid ray, so the
         cursor and modifier keys come from the last mouse event."""
@@ -700,7 +763,19 @@ class State:
     def onMouseWheelEvent(self, kwargs):
         device = kwargs["ui_event"].device()
         up = device.mouseWheel() > 0
+        if self.mode == "contour":
+            if device.isCtrlKey() == device.isShiftKey():
+                return False
+            change = self.contour.adjust_count if device.isCtrlKey() else self.contour.rotate
+            changed = change(1 if up else -1)
+            self._refresh()
+            return changed
         if device.isCtrlKey() and not device.isShiftKey():
+            # Right after a stroke the wheel sets its rows; any other edit or Esc ends that.
+            if self.mode == "draw" and self.stroke.latest is not None:
+                changed = self.stroke.adjust_count(1 if up else -1)
+                self._refresh()
+                return changed
             return self._change_loops(1 if up else -1)
         parm = kwargs["node"].parm("relax_radius")
         if not device.isShiftKey() or parm is None or self.mode != "draw":
@@ -754,6 +829,27 @@ class State:
             else:
                 self.select.clear()
             self.select.show(None)
+            self._refresh()
+            return True
+        if device.keyString().lower() == "esc" and self.mode == "contour" and (
+                self.contour.pending or self.contour.start_ray):
+            self.cancelled = False
+            if self.contour.start_ray:
+                self.contour.drop_press()
+                self.cancelled = True
+            else:
+                self.contour.discard()
+            self._show(Hover(), None)
+            self._refresh()
+            return True
+        if (device.keyString().lower() == "esc" and self.mode == "draw" and (
+                self.stroke.stroke or self.stroke.pending or self.stroke.latest)):
+            if self.stroke.stroke is not None:
+                self.stroke.drop_press()
+                self.cancelled = True
+            else:
+                self.stroke.discard()
+            self._show(Hover(), None)
             self._refresh()
             return True
         return self._hold_key(device) is not None
@@ -1094,6 +1190,7 @@ def create_template(state_name, label, icon):
     add_action(modes, "mode_draw", "Quad Draw Mode", "F")
     add_action(modes, "mode_cut", "Multi-Cut Mode", "G")
     add_action(modes, "mode_select", "Select Mode", "H")
+    add_action(modes, "mode_contour", "Contours Mode", "J")
     menu.addMenu(modes)
     menu.addSeparator()
     menu.addActionItem("cut_apply", "Apply Cut", hotkey=ACCEPT_HOTKEY)
