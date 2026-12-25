@@ -1399,5 +1399,161 @@ class SelectTests(StateBase):
         self.assertIn("first", self.viewer.message)
 
 
+class ContourTests(StateBase):
+    """The reference is a tube of radius 1 along Y, seen from the side."""
+
+    def setUp(self):
+        super().setUp()
+        self.node.setInput(0, self.tube("tube", 0.0))
+        self.menu("mode_contour")
+
+    def tube(self, name, x):
+        tube = self.geo.createNode("tube", name)
+        tube.parm("type").set("poly")
+        tube.parmTuple("rad").set((1, 1))
+        tube.parm("height").set(8)
+        tube.parm("rows").set(33)
+        tube.parm("cols").set(48)
+        tube.parm("tx").set(x)
+        return tube
+
+    def stroke(self, y, x0=-2.0, x1=2.0):
+        self.drag((x0, y), (x1, y))
+
+    def counts_stored(self):
+        mesh = self.stored()
+        return len(mesh.points), len(mesh.faces)
+
+    def assertOnTube(self):
+        for x, y, z in self.stored().points.values():
+            self.assertAlmostEqual((x * x + z * z) ** 0.5, 1.0, delta=0.01)
+
+    def key(self, name):
+        event = FakeEvent((0, 0), None, key=name)
+        return self.state.onKeyEvent({"node": self.node, "ui_event": event})
+
+    def test_first_ring_waits_and_second_bridges(self):
+        self.stroke(0.0)
+        self.assertEqual(self.counts_stored(), (0, 0))
+        self.assertEqual(len(self.overlay.selection[0]), 12)
+        before = self.undo_count()
+        self.stroke(1.0)
+        self.assertEqual(self.counts_stored(), (24, 12))
+        self.assertEqual(self.undo_count(), before + 1)
+        self.assertOnTube()
+        mesh = self.stored()
+        for fid in mesh.faces:
+            x, _, z = mesh.face_center(fid)
+            nx, _, nz = mesh.face_normal(fid)
+            self.assertGreater(x * nx + z * nz, 0)
+        hou.undos.performUndo()
+        self.assertEqual(self.counts_stored(), (0, 0))
+
+    def test_next_ring_copies_the_border(self):
+        self.stroke(0.0)
+        self.stroke(1.0)
+        self.node.parm("contour_segments").set(7)
+        self.stroke(2.0)
+        self.assertEqual(self.counts_stored(), (36, 24))
+        self.assertTrue(self.wheel(1, ctrl=True))  # locked to the border
+        self.assertEqual(self.counts_stored(), (36, 24))
+
+    def test_count_and_rotation(self):
+        self.stroke(0.0)
+        self.assertTrue(self.wheel(-1, ctrl=True))
+        self.assertEqual(len(self.overlay.selection[0]), 11)
+        self.stroke(1.0)
+        self.assertTrue(self.wheel(-1, ctrl=True))
+        self.assertEqual(self.counts_stored(), (20, 10))
+        before = sorted(self.stored().points.values())
+        self.assertTrue(self.wheel(1, shift=True))
+        self.assertEqual(self.counts_stored(), (20, 10))
+        self.assertNotEqual(sorted(self.stored().points.values()), before)
+        self.assertOnTube()
+
+    def test_escape_discards_the_waiting_ring(self):
+        self.stroke(0.0)
+        self.assertTrue(self.key("Esc"))
+        self.assertEqual(self.overlay.selection[0], [])
+        self.stroke(1.0)
+        self.assertEqual(self.counts_stored(), (0, 0))
+
+    def test_symmetry_makes_open_strips(self):
+        self.node.parm("symmetry").set(1)
+        self.stroke(0.0)
+        self.stroke(0.5)
+        self.assertEqual(self.counts_stored(), (26, 12))
+        xs = [p[0] for p in self.stored().points.values()]
+        self.assertAlmostEqual(min(xs), 0.0, places=4)
+        self.stroke(1.0, 2.0, -2.0)
+        self.assertEqual(self.counts_stored(), (39, 24))
+
+    def test_separate_limbs_do_not_join(self):
+        merge = self.geo.createNode("merge")
+        merge.setInput(0, self.tube("left", -3.0))
+        merge.setInput(1, self.tube("right", 3.0))
+        self.node.setInput(0, merge)
+        self.stroke(0.0, -5.0, -1.0)
+        self.stroke(0.5, 1.0, 5.0)
+        self.assertEqual(self.counts_stored(), (0, 0))
+        self.stroke(1.0, 1.0, 5.0)
+        self.assertEqual(self.counts_stored(), (24, 12))
+
+
+class StripTests(StateBase):
+    """The reference is the XY plane of Base. The default radius gives a width of 0.8."""
+
+    def setUp(self):
+        super().setUp()
+        self.menu("mode_strip")
+
+    def line(self, x0, x1, y=0.0):
+        self.drag(*[(x0 + (x1 - x0) * i / 20.0, y) for i in range(21)])
+
+    def counts_stored(self):
+        mesh = self.stored()
+        return len(mesh.points), len(mesh.faces)
+
+    def test_stroke_makes_square_quads_facing_up(self):
+        before = self.undo_count()
+        self.line(0.0, 4.0)
+        self.assertEqual(self.counts_stored(), (12, 5))
+        self.assertEqual(self.undo_count(), before + 1)
+        mesh = self.stored()
+        self.assertTrue(all(mesh.face_normal(f)[2] > 0.9 for f in mesh.faces))
+        ys = sorted({round(p[1], 3) for p in mesh.points.values()})
+        self.assertEqual(ys, [-0.4, 0.4])
+        hou.undos.performUndo()
+        self.assertEqual(self.counts_stored(), (0, 0))
+
+    def test_wheel_adjusts_count_and_width(self):
+        self.line(0.0, 4.0)
+        self.assertTrue(self.wheel(1, ctrl=True))
+        self.assertEqual(self.counts_stored(), (14, 6))
+        self.assertTrue(self.wheel(1, shift=True))
+        self.assertEqual(self.counts_stored(), (14, 6))
+        self.assertAlmostEqual(max(p[1] for p in self.stored().points.values()), 0.44, places=3)
+        self.assertEqual(self.node.parm("strip_radius").eval(), 44)
+
+    def test_continues_from_a_border_edge(self):
+        self.give(grid_mesh(1, 1))
+        self.line(1.0, 4.0, 0.5)
+        self.assertEqual(self.counts_stored(), (10, 4))
+        self.assertTrue(self.stored()._valid(self.stored().faces))
+        self.assertEqual(len(self.at(1, 0)), 1)
+        self.assertEqual(len(self.at(1, 1)), 1)
+
+    def test_click_makes_nothing(self):
+        self.click((0.0, 0.0))
+        self.assertEqual(self.counts_stored(), (0, 0))
+
+    def test_stroke_stops_at_the_mirror_plane(self):
+        self.node.parm("symmetry").set(1)
+        self.line(3.0, -3.0)
+        xs = [p[0] for p in self.stored().points.values()]
+        self.assertAlmostEqual(min(xs), 0.0, places=4)
+        self.assertAlmostEqual(max(xs), 3.0, places=4)
+
+
 if __name__ == "__main__":
     unittest.main()

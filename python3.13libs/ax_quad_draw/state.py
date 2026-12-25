@@ -10,34 +10,41 @@ import viewerstate.utils as su
 
 from . import mesh as qm
 from . import project, store
+from .contour import ContourTool
 from .cut import CutTool, Ray
 from .pick import Picker
 from .selection import ACTIONS, SelectTool
+from .strip import StripTool
 
 DRAG_PIXELS = 4        # a press that moves less than this counts as a click
 EXTEND_KEY = "b"  # Tab and D are taken by the node menu and Display Options
 LOOP_KEY = "a"    # Houdini's own key for loop selection
 
-MODES = ("draw", "cut", "select")
-MODE_LABELS = {"draw": "Quad Draw", "cut": "Multi-Cut", "select": "Select"}
+MODES = ("draw", "cut", "select", "contour", "strip")
+MODE_LABELS = {"draw": "Quad Draw", "cut": "Multi-Cut", "select": "Select",
+               "contour": "Contours", "strip": "PolyStrips"}
 MAX_LOOPS = 20
 ACCEPT_HOTKEY = "h.pane.gview.accept"  # Enter, as in the Curve state
 
 # Lines at the bottom of the viewport, in grey. The blue line below them is State._prompt().
 HINTS = {
     "draw": "Hold B to extend an edge (LMB) or a border loop (MMB).\n"
-            "Press G for Multi-Cut or H to select.",
+            "Press G for Multi-Cut, H to select, J for Contours or K for PolyStrips.",
     "cut": "Hold Shift to snap along an edge, or Ctrl to insert edge loops.\n"
            "Press Backspace to remove the last cut point or Esc to discard the cut.",
     "select": "Hold A to select full (MMB) or partial (LMB) loops.\n"
               "Double-LMB click to select an edge or face loop or double-MMB click to ring select edges.",
+    "contour": "Drag a line across the reference to ring it, then another to bridge them.\n"
+               "Ctrl + mouse wheel sets the segments, Shift + mouse wheel rotates the last ring.",
+    "strip": "Drag across the surface to lay a strip. Start or end on a border edge to continue it.\n"
+             "Ctrl + mouse wheel sets the quads, Shift + mouse wheel sets the width.",
 }
 
 HUD = {
     "title": "AX Quad Draw",
     "icon": "custom_hda_icon",
     "rows": [
-        {"id": "mode", "label": "Mode", "key": "F / G / H", "value": "Quad Draw"},
+        {"id": "mode", "label": "Mode", "key": "F / G / H / J / K", "value": "Quad Draw"},
         {"id": "mode_g", "type": "choicegraph", "count": len(MODES), "value": 0},
         {"type": "divider"},
         # No "current" here: Houdini reads it before the rows exist. _update_hud sets the page.
@@ -85,6 +92,18 @@ HUD = {
                 {"label": "Straighten", "key": "Shift S"},
                 {"label": "Delete selected", "key": "Del"},
                 {"label": "Clear selection", "key": "MMB / Esc"},
+            ]},
+            {"id": "contour", "type": "group", "rows": [
+                {"label": "Add ring across the surface", "key": "LMB drag"},
+                {"label": "Number of segments", "key": "Ctrl mouse_wheel"},
+                {"label": "Rotate last ring", "key": "Shift mouse_wheel"},
+                {"label": "Discard unjoined ring", "key": "Esc"},
+            ]},
+            {"id": "strip", "type": "group", "rows": [
+                {"label": "Draw a strip of quads", "key": "LMB drag"},
+                {"label": "Number of quads", "key": "Ctrl mouse_wheel"},
+                {"label": "Strip width", "key": "Shift mouse_wheel"},
+                {"label": "Cancel the stroke", "key": "Esc"},
             ]},
         ]},
     ],
@@ -218,6 +237,8 @@ class State:
         self.shown_loops = None   # loop count in the HUD
         self.cut = CutTool(self)
         self.select = SelectTool(self)
+        self.contour = ContourTool(self)
+        self.strip = StripTool(self)
         self._reset_gesture()
 
     # ---- lifecycle -------------------------------------------------------------------------
@@ -229,6 +250,8 @@ class State:
         self.notice = False
         self.shown_hint = self.shown_prompt = None
         self.cut.discard()
+        self.contour.discard()
+        self.strip.discard()
         if self.node.input(1) is not None and not store.load(self.node).points:
             try:
                 store.load_from_input(self.node)
@@ -260,6 +283,8 @@ class State:
         self.cut.drop_press()
         self.select.drop_press()
         self.select.loop_released()
+        self.contour.drop_press()
+        self.strip.drop_press()
         self.extend_key = self.loop_key = False
         if self.mode == "cut":
             self.cut.show()
@@ -271,6 +296,8 @@ class State:
         self._cancel()
         self.cut.discard()
         self.select.clear()
+        self.contour.discard()
+        self.strip.discard()
         self.overlay.show(False)
         self.scene_viewer.clearPromptMessage()
 
@@ -298,6 +325,8 @@ class State:
             self.cut.apply()
             self.cut.discard()
         self.select.clear()
+        self.contour.discard()
+        self.strip.discard()
         self.mode = mode
         self.notice = False
         self.extend_key = self.loop_key = False
@@ -348,6 +377,12 @@ class State:
             if self.select:
                 return "Middle-click to clear selection."
             return "Click points, edges or faces to select them, or drag a box."
+        if self.mode == "contour":
+            if self.contour.pending is not None:
+                return "Drag a second line across the reference to bridge to this ring."
+            return "Drag a line across the reference."
+        if self.mode == "strip":
+            return "Drag across the surface to draw a strip."
         return "Click to place dots, then Shift-click between them to fill a quad."
 
     def _refresh(self):
@@ -381,6 +416,8 @@ class State:
         self.picker = Picker(mesh)
         self.cut.discard()  # its anchors refer to the previous mesh
         self.select.clear()
+        self.contour.discard()
+        self.strip.discard()
         self.overlay.set_mesh(mesh)
 
     # ---- options ---------------------------------------------------------------------------
@@ -637,6 +674,23 @@ class State:
             self._refresh()
             return True
 
+        if self.mode == "contour":
+            origin, direction = ui_event.ray()
+            ray = Ray(tuple(origin), qm.normalize(tuple(direction)), screen)
+            click = reason == hou.uiEventReason.Picked
+            released = not left or reason in (hou.uiEventReason.Changed,
+                                              hou.uiEventReason.Picked)
+            self.contour.mouse(ray, left, click, released)
+            self._refresh()
+            return True
+
+        if self.mode == "strip":
+            released = not left or reason in (hou.uiEventReason.Changed,
+                                              hou.uiEventReason.Picked)
+            self.strip.mouse(cursor, screen, left, reason == hou.uiEventReason.Picked, released)
+            self._refresh()
+            return True
+
         self.snap = False
         if self.mode == "cut":
             if self.action is None and not (ctrl and self.cut.pressed is None):
@@ -700,6 +754,20 @@ class State:
     def onMouseWheelEvent(self, kwargs):
         device = kwargs["ui_event"].device()
         up = device.mouseWheel() > 0
+        if self.mode == "contour":
+            if device.isCtrlKey() == device.isShiftKey():
+                return False
+            change = self.contour.adjust_count if device.isCtrlKey() else self.contour.rotate
+            changed = change(1 if up else -1)
+            self._refresh()
+            return changed
+        if self.mode == "strip":
+            if device.isCtrlKey() == device.isShiftKey():
+                return False
+            change = self.strip.adjust_count if device.isCtrlKey() else self.strip.adjust_width
+            changed = change(1 if up else -1)
+            self._refresh()
+            return changed
         if device.isCtrlKey() and not device.isShiftKey():
             return self._change_loops(1 if up else -1)
         parm = kwargs["node"].parm("relax_radius")
@@ -754,6 +822,24 @@ class State:
             else:
                 self.select.clear()
             self.select.show(None)
+            self._refresh()
+            return True
+        if device.keyString().lower() == "esc" and self.mode == "contour" and (
+                self.contour.pending or self.contour.start_ray):
+            self.cancelled = False
+            if self.contour.start_ray:
+                self.contour.drop_press()
+                self.cancelled = True
+            else:
+                self.contour.discard()
+            self._show(Hover(), None)
+            self._refresh()
+            return True
+        if (device.keyString().lower() == "esc" and self.mode == "strip"
+                and self.strip.stroke is not None):
+            self.strip.drop_press()
+            self.cancelled = True
+            self._show(Hover(), None)
             self._refresh()
             return True
         return self._hold_key(device) is not None
@@ -1094,6 +1180,8 @@ def create_template(state_name, label, icon):
     add_action(modes, "mode_draw", "Quad Draw Mode", "F")
     add_action(modes, "mode_cut", "Multi-Cut Mode", "G")
     add_action(modes, "mode_select", "Select Mode", "H")
+    add_action(modes, "mode_contour", "Contours Mode", "J")
+    add_action(modes, "mode_strip", "PolyStrips Mode", "K")
     menu.addMenu(modes)
     menu.addSeparator()
     menu.addActionItem("cut_apply", "Apply Cut", hotkey=ACCEPT_HOTKEY)

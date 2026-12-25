@@ -1,5 +1,6 @@
 """Reference surface queries and symmetry for AX Quad Draw."""
 import hou
+import numpy as np
 
 from . import mesh as qm
 
@@ -19,6 +20,62 @@ class Reference:
         self.geometry = geometry.freeze(True)
         self._verb = hou.sopNodeTypeCategory().nodeVerb("ray")
         self._verb.setParms({"method": 0, "putnml": 1})
+        self._triangles = None  # (points, corners), built by the first slice
+
+    def center(self):
+        return tuple(self.geometry.boundingBox().center())
+
+    def normal(self, position):
+        """Surface normal closest to a position."""
+        source, result = hou.Geometry(), hou.Geometry()
+        source.createPoint().setPosition(hou.Vector3(position))
+        self._verb.execute(result, [source, self.geometry])
+        return qm.normalize(result.pointFloatAttribValues("N"))
+
+    def _mesh(self):
+        if self._triangles is None:
+            points = np.array(self.geometry.pointFloatAttribValues("P")).reshape(-1, 3)
+            corners = []
+            for prim in self.geometry.prims():
+                if prim.type() == hou.primType.Polygon and prim.isClosed():
+                    ids = [v.point().number() for v in prim.vertices()]
+                    corners.extend((ids[0], ids[i], ids[i + 1]) for i in range(1, len(ids) - 1))
+            self._triangles = points, np.array(corners, dtype=int).reshape(-1, 3)
+        return self._triangles
+
+    def slice(self, origin, normal):
+        """Lines where a plane cuts the surface, as [(positions, closed)]."""
+        points, corners = self._mesh()
+        height = (points - np.array(origin)) @ np.array(normal)
+        above = height >= 0.0
+        sides = above[corners]
+        crossed = corners[sides.any(axis=1) & ~sides.all(axis=1)]
+        links = {}  # crossed edge -> the edges a segment joins it to
+        for triangle in crossed.tolist():
+            ends = [(min(a, b), max(a, b)) for a, b in qm.face_edges(triangle)
+                    if above[a] != above[b]]
+            links.setdefault(ends[0], []).append(ends[1])
+            links.setdefault(ends[1], []).append(ends[0])
+
+        def position(edge):
+            a, b = edge
+            t = height[a] / (height[a] - height[b])
+            return tuple((points[a] + (points[b] - points[a]) * t).tolist())
+
+        lines = []
+        # Open lines first, so each is walked from an end.
+        for start in sorted(links, key=lambda e: len(links[e]) != 1):
+            if not links[start]:
+                continue
+            chain = [start]
+            while links[chain[-1]]:
+                current = chain[-1]
+                following = links[current].pop()
+                links[following].remove(current)
+                chain.append(following)
+            closed = len(chain) > 2 and chain[-1] == start
+            lines.append(([position(e) for e in (chain[:-1] if closed else chain)], closed))
+        return lines
 
     def raycast(self, origin, direction):
         """(position, normal) of the first hit, normal facing the ray origin, or None."""
