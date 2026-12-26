@@ -7,9 +7,12 @@ Scans the scene for all import/reference nodes (File SOP, Alembic SOP, MtlxImage
 and presents a UI to view and relink their file paths, natively inheriting Houdini 22's Theme.
 """
 
-import hou
+import glob
+import html
 import os
 import re
+
+import hou
 from PySide6 import QtWidgets, QtCore, QtGui
 
 _ICON_CACHE = {}
@@ -91,6 +94,8 @@ BLOCKED_PARM_NAMES = {
     "soho_program", "soho_pipecmd",
     "vm_picture", "vm_dcmfilename", "vm_dsmfilename",
     "vm_cryptolayeroutput",
+    "basedir", "descriptivelabel", "rendergallerysource",
+    "savetodirectory", "savetodirectory_directory",
     "iconpath", "helppath", "assetpath",
     "colorpath", "presetpath", "gallerypath",
     "shoppath", "vexsource", "shopclassname",
@@ -115,168 +120,410 @@ BLOCKED_VALUE_PATTERNS = re.compile(
     re.IGNORECASE,
 )
 
+# Parms that write files but don't carry Houdini's "write" file chooser tag.
+OUTPUT_PARMS = {
+    ("rop_alembic", "filename"),
+    ("usdrender_rop", "outputimage"),
+    ("usdrender_rop", "picture"),
+    ("rop_geometry", "sopoutput"),
+    ("karma", "picture"),
+}
+
+# Per-frame and per-tile tokens. They must survive every edit: expanding them
+# would turn a sequence or a UDIM set into a single file.
+PATH_TOKEN_RE = re.compile(
+    r"\$\{(?:FF|F\d*|T)\}"
+    r"|\$(?:FF|F\d*|T)(?![A-Za-z0-9_])"
+    r"|(?i:<udim>|<uvtile>|%\(udim\)d)"
+)
+_OS_RE = re.compile(r"\$\{OS\}|\$OS(?![A-Za-z0-9_])")
+
 
 # ---------------------------------------------------------------------------
-# Helpers
+# Path helpers
 # ---------------------------------------------------------------------------
-def _looks_like_path(value: str) -> bool:
-    if not value:
+def expand_keep_tokens(raw, node=None):
+    """Expand variables in raw, but leave $F, <UDIM> and similar tokens as they are."""
+    held = []
+
+    def _hold(text):
+        held.append(text)
+        return f"<AXTOK{len(held) - 1}>"
+
+    text = raw.replace("\\", "/")
+    text = PATH_TOKEN_RE.sub(lambda m: _hold(m.group()), text)
+    if node is not None:
+        # expandString() has no node context, so $OS is resolved here.
+        text = _OS_RE.sub(lambda m: _hold(node.name()), text)
+    text = hou.text.expandString(text).replace("\\", "/")
+    return re.sub(r"<AXTOK(\d+)>", lambda m: held[int(m.group(1))], text)
+
+
+def filename_regex(template):
+    """Regex for the file names that a path's last component can stand for."""
+    name = os.path.basename(template.replace("\\", "/"))
+    out, prev = [], 0
+    for m in PATH_TOKEN_RE.finditer(name):
+        out.append(re.escape(name[prev:m.start()]))
+        token = m.group().lower()
+        if token == "<uvtile>":
+            out.append(r"u\d+_v\d+")
+        elif token in ("$t", "${t}", "$ff", "${ff}"):
+            out.append(r"-?\d+(?:\.\d+)?")
+        else:
+            out.append(r"-?\d+")
+        prev = m.end()
+    out.append(re.escape(name[prev:]))
+    return re.compile("".join(out) + r"\Z", re.IGNORECASE)
+
+
+def path_exists(template):
+    """True if the file exists, or any frame/tile of a path with tokens does."""
+    if not template:
         return False
-    if BLOCKED_VALUE_PATTERNS.match(value):
+    if not PATH_TOKEN_RE.search(template):
+        if os.path.exists(template):
+            return True
+        if os.path.isabs(template):
+            return False
+        # Files that ship with Houdini, such as default.bgeo and Mandril.pic.
+        for folder in ("", "geo/", "pic/"):
+            try:
+                if hou.findFile(folder + template):
+                    return True
+            except hou.OperationFailed:
+                pass
         return False
-    
-    if value.lower().startswith("op:"):
+
+    out, prev = [], 0
+    for m in PATH_TOKEN_RE.finditer(template):
+        out.append(glob.escape(template[prev:m.start()]))
+        out.append("*")
+        prev = m.end()
+    out.append(glob.escape(template[prev:]))
+    rx = filename_regex(template)
+    return any(rx.match(os.path.basename(p)) for p in glob.iglob("".join(out)))
+
+
+def retokenize(template, picked):
+    """If picked is one frame/tile of template's file name, put the token back."""
+    if PATH_TOKEN_RE.search(os.path.basename(template)):
+        folder, name = os.path.split(picked.replace("\\", "/"))
+        if filename_regex(template).match(name):
+            return f"{folder.rstrip('/')}/{os.path.basename(template)}"
+    return picked
+
+
+def repath(template, old_folder, new_folder):
+    """Move template from old_folder to new_folder; None if it isn't inside."""
+    path = template.replace("\\", "/")
+    old = old_folder.replace("\\", "/").rstrip("/")
+    new = new_folder.replace("\\", "/").rstrip("/")
+    if not old or not new or not path.lower().startswith(old.lower() + "/"):
+        return None
+    return new + path[len(old):]
+
+
+def make_relative(template, variables):
+    """Swap the longest matching prefix for its $VARIABLE; None if none match."""
+    for name, value in variables:
+        result = repath(template, value, f"${name}")
+        if result is not None:
+            return result
+    return None
+
+
+def common_folder(paths):
+    """Deepest folder shared by all paths, or the first path's folder."""
+    folders = [os.path.dirname(p) for p in paths if os.path.dirname(p)]
+    if not folders:
+        return ""
+    try:
+        return os.path.commonpath(folders).replace("\\", "/")
+    except ValueError:  # different drives
+        return folders[0]
+
+
+def wildcard_to_regex(pattern, case_sensitive=False):
+    """Everything is literal except * and ?."""
+    rx = re.escape(pattern).replace(r"\*", ".*").replace(r"\?", ".")
+    return re.compile(rx, 0 if case_sensitive else re.IGNORECASE)
+
+
+def replace_literal(pattern, replacement, text):
+    # A function keeps backslashes in Windows paths literal. Empty matches
+    # (from a trailing *) are left alone so the text isn't inserted twice.
+    return pattern.sub(lambda m: replacement if m.group() else "", text)
+
+
+def houdini_variables():
+    """Path variables as (name, value), longest value first."""
+    known = {}
+    for name in ("HIP", "JOB", "HFS", "HOME", "TEMP", "HSITE"):
+        value = hou.text.expandString(f"${name}").replace("\\", "/").rstrip("/")
+        if value and value != f"${name}":
+            known[name] = value
+    try:
+        output, _ = hou.hscript("set")
+    except hou.Error:
+        output = ""
+    for line in output.splitlines():
+        name, sep, value = line.partition("=")
+        name = name.strip()
+        value = value.strip().strip("'\"").replace("\\", "/").rstrip("/")
+        if sep and name and name not in known and "/" in value and os.path.isdir(value):
+            known[name] = value
+    return sorted(known.items(), key=lambda kv: -len(kv[1]))
+
+
+# ---------------------------------------------------------------------------
+# Scene scan
+# ---------------------------------------------------------------------------
+def _as_node(value):
+    path = value[3:] if value.lower().startswith("op:") else value
+    return hou.node(re.split(r"[\[{]", path)[0]) if path else None
+
+
+def _looks_like_path(value):
+    if not value or BLOCKED_VALUE_PATTERNS.match(value):
+        return False
+    if value.lower().startswith("op:") or _as_node(value) is not None:
         return True
-        
-    if hou.node(value) is not None:
-        return True
-        
     if len(value) < 4:
         return False
-        
-    has_sep = "/" in value or "\\" in value
-    has_ext = bool(re.search(r'\.[a-zA-Z0-9]{2,6}$', value))
-    return has_sep or has_ext
+    return "/" in value or "\\" in value or bool(re.search(r"\.[a-zA-Z0-9]{2,6}$", value))
 
-def _is_inside_locked_hda(node):
-    parent = node.parent()
-    while parent is not None:
-        if isinstance(parent, hou.OpNode):
-            try:
-                if parent.isLockedHDA():
-                    return True
-            except AttributeError:
-                pass
-        parent = parent.parent() if hasattr(parent, "parent") else None
-    return False
+
+def _source_parm(parm):
+    """The parm that set() really edits when parm is a channel reference."""
+    for _ in range(20):
+        ref = parm.getReferencedParm()
+        if ref.path() == parm.path():
+            break
+        parm = ref
+    return parm
+
+
+def _known_parms(node, type_name):
+    names = []
+    for key, parm_names in NODE_PARAM_MAP.items():
+        if type_name.startswith(key):
+            names.extend(n for n in parm_names if n not in names)
+    for name in names:
+        parm = node.parm(name)
+        if parm is None:
+            continue
+        yield parm
+        if name.endswith("1"):  # multiparm: filepath1, filepath2, ...
+            i = 2
+            while node.parm(f"{name[:-1]}{i}") is not None:
+                yield node.parm(f"{name[:-1]}{i}")
+                i += 1
+
+
+def _fallback_parms(node):
+    for parm in node.parms():
+        name = parm.name()
+        if name in BLOCKED_PARM_NAMES or not FALLBACK_PARM_RE.match(name):
+            continue
+        tmpl = parm.parmTemplate()
+        if (tmpl.type() == hou.parmTemplateType.String
+                and tmpl.stringType() == hou.stringParmType.FileReference):
+            yield parm
+
 
 def collect_nodes(root=None):
-    if root is None:
-        root = hou.node("/")
-
     results = []
-    visited = set()
+    seen = set()
 
-    def _walk(node, inside_locked=False):
-        if node.path() in visited:
-            return
-        visited.add(node.path())
-
-        if inside_locked:
-            return
-
-        is_locked_hda = False
+    def _add(parm):
+        if parm.path() in seen:
+            return False
         try:
-            if node.isLockedHDA():
-                is_locked_hda = True
-        except AttributeError:
-            pass
+            value = parm.eval()
+            if not isinstance(value, str) or not _looks_like_path(value):
+                return False
+            entry = _make_entry(parm.node(), parm)
+            if BLOCKED_VALUE_PATTERNS.match(entry["raw"]):
+                return False
+        except hou.Error:
+            return False
+        seen.add(parm.path())
+        results.append(entry)
+        return True
 
+    def _walk(node):
         type_name = node.type().name()
-        base_type = type_name.split("::")[0]
-        if base_type in BLOCKED_NODE_TYPES:
-            for child in node.children():
-                _walk(child, inside_locked=is_locked_hda)
+        if type_name.split("::")[0] not in BLOCKED_NODE_TYPES:
+            found = [_add(p) for p in _known_parms(node, type_name)]
+            if not any(found):
+                for parm in _fallback_parms(node):
+                    _add(parm)
+        if isinstance(node, hou.OpNode) and node.isLockedHDA():
             return
-
-        known_parms = list(NODE_PARAM_MAP.get(type_name, []))
-        for key in NODE_PARAM_MAP:
-            if type_name.startswith(key) and NODE_PARAM_MAP[key] not in [known_parms]:
-                for p in NODE_PARAM_MAP[key]:
-                    if p not in known_parms:
-                        known_parms.append(p)
-
-        found_parms = set()
-
-        for parm_name in known_parms:
-            parm = node.parm(parm_name)
-            if parm is None:
-                continue
-            try:
-                raw = parm.rawValue()
-                resolved = parm.eval()
-                if isinstance(resolved, str) and _looks_like_path(resolved):
-                    results.append(_make_entry(node, parm, raw, resolved))
-                    found_parms.add(parm_name)
-            except Exception:
-                pass
-
-        if not found_parms:
-            for parm in node.parms():
-                pname = parm.name()
-                if pname in found_parms or pname in BLOCKED_PARM_NAMES:
-                    continue
-                if not FALLBACK_PARM_RE.match(pname):
-                    continue
-                try:
-                    tmpl = parm.parmTemplate()
-                    if tmpl.type() != hou.parmTemplateType.String or tmpl.stringType() != hou.stringParmType.FileReference:
-                        continue
-                    raw = parm.rawValue()
-                    resolved = parm.eval()
-                    if isinstance(resolved, str) and _looks_like_path(resolved):
-                        results.append(_make_entry(node, parm, raw, resolved))
-                except Exception:
-                    pass
-
         for child in node.children():
-            _walk(child, inside_locked=is_locked_hda)
+            _walk(child)
 
-    _walk(root, inside_locked=False)
+    _walk(root or hou.node("/"))
+
+    # Houdini's own list covers parms the name-based scan can't know about,
+    # such as USD light textures.
+    prefix = root.path().rstrip("/") + "/" if root else "/"
+    for parm, _path in hou.fileReferences():
+        if parm is None or parm.name() in BLOCKED_PARM_NAMES:
+            continue
+        node = parm.node()
+        if not parm.path().startswith(prefix) or node.isInsideLockedHDA():
+            continue
+        if node.type().name().split("::")[0] in BLOCKED_NODE_TYPES:
+            continue
+        _add(parm)
     return results
 
 
-def _make_entry(node, parm, raw, resolved):
-    expanded = hou.expandString(resolved)
-    
-    clean_node_path = expanded
-    if clean_node_path.lower().startswith("op:"):
-        clean_node_path = clean_node_path[3:] 
-        
-    is_node = hou.node(clean_node_path) is not None
-    
-    if is_node:
-        exists = True
+def _make_entry(node, parm):
+    edit_parm = _source_parm(parm)
+    read_only = ""
+    if edit_parm.keyframes():
+        raw = edit_parm.rawValue()
+        expanded = parm.eval()
+        read_only = "Path is driven by an expression"
     else:
-        exists = os.path.exists(expanded) if expanded else False
-        
-    node_name = node.name()
-    node_type = node.type().name()
-    parm_name = parm.name()
+        raw = edit_parm.unexpandedString()
+        if "`" in raw:
+            expanded = parm.eval()
+            read_only = "Path contains a backtick expression"
+        else:
+            expanded = expand_keep_tokens(raw, edit_parm.node())
+            if edit_parm.isLocked():
+                read_only = "Parameter is locked"
 
-    # Precompute the lowercase search blob once, at scan time, instead of
-    # rebuilding it (join + lower over 5 strings) on every filter keystroke.
-    search_blob = " ".join([node_name, node_type, parm_name, raw, resolved]).lower()
+    target = _as_node(expanded)
+    is_node_ref = target is not None or expanded.lower().startswith("op:")
+    exists = target is not None if is_node_ref else path_exists(expanded)
+
+    node_type = node.type().name()
+    is_output = not is_node_ref and (
+        parm.parmTemplate().tags().get("filechooser_mode") == "write"
+        or (node.type().nameComponents()[2], parm.name()) in OUTPUT_PARMS
+    )
 
     return {
+        "key":          parm.path(),
         "node":         node,
         "node_path":    node.path(),
-        "node_name":    node_name,
         "node_type":    node_type,
-        "parm":         parm,
-        "parm_name":    parm_name,
+        "parm_name":    parm.name(),
+        "edit_parm":    edit_parm,
+        "edit_key":     edit_parm.path(),
         "raw":          raw,
-        "resolved":     resolved,
         "expanded":     expanded,
         "exists":       exists,
-        "_search_blob": search_blob,
+        "is_output":    is_output,
+        "is_node_ref":  is_node_ref,
+        "read_only":    read_only,
+        # Built once here rather than on every filter keystroke.
+        "_search_blob": " ".join([node.path(), node_type, parm.name(), raw, expanded]).lower(),
     }
+
+
+def is_missing(entry):
+    return not entry["exists"] and not entry["is_output"]
+
+
+# ---------------------------------------------------------------------------
+# Editing and searching (no UI)
+# ---------------------------------------------------------------------------
+def blocked_reason(entry):
+    """Why this path can't be edited, or an empty string."""
+    return "Points to a node, not a file" if entry["is_node_ref"] else entry["read_only"]
+
+
+def apply_path_changes(changes, undo_label):
+    """Write (entry, new_path) pairs in one undo step.
+
+    Returns (number of paths written, [(entry, reason), ...]).
+    """
+    count, failures, done = 0, [], set()
+    with hou.undos.group(f"AX Reference Manager: {undo_label}"):
+        for e, new_path in changes:
+            if blocked_reason(e):
+                failures.append((e, blocked_reason(e)))
+                continue
+            if new_path == e["raw"] or e["edit_key"] in done:
+                continue
+            try:
+                e["edit_parm"].set(new_path)
+            except hou.ObjectWasDeleted:
+                failures.append((e, "Node was deleted"))
+            except (hou.PermissionError, PermissionError):
+                failures.append((e, "Parameter is locked or read-only"))
+            except (hou.Error, TypeError) as ex:
+                failures.append((e, str(ex)))
+            else:
+                done.add(e["edit_key"])
+                count += 1
+    return count, failures
+
+
+def _fuzzy_key(name):
+    root, ext = os.path.splitext(name.lower())
+    return re.sub(r"[-_ ]+", "_", root) + ext
+
+
+def search_directory(root, entries, progress=None):
+    """Find each entry's file name under root.
+
+    Returns [(entry, candidate paths), ...], or None if progress(folder_count)
+    returned False. Paths with tokens give one candidate per folder.
+    """
+    names, token_rx = {}, {}
+    for e in entries:
+        name = os.path.basename(e["expanded"])
+        names[e["key"]] = name
+        if name and PATH_TOKEN_RE.search(name):
+            token_rx[name] = filename_regex(name)
+    plain = [n for n in names.values() if n and n not in token_rx]
+    exact = {n.lower(): [] for n in plain}
+    fuzzy = {_fuzzy_key(n): [] for n in plain}
+    tokens = {n: [] for n in token_rx}
+
+    for i, (folder, _, files) in enumerate(os.walk(root)):
+        if progress and i % 50 == 0 and progress(i) is False:
+            return None
+        folder = folder.replace("\\", "/").rstrip("/")
+        for fname in files:
+            if fname.lower() in exact:
+                exact[fname.lower()].append(f"{folder}/{fname}")
+            if _fuzzy_key(fname) in fuzzy:
+                fuzzy[_fuzzy_key(fname)].append(f"{folder}/{fname}")
+        for name, rx in token_rx.items():
+            if any(rx.match(f) for f in files):
+                tokens[name].append(f"{folder}/{name}")
+
+    results = []
+    for e in entries:
+        name = names[e["key"]]
+        found = tokens.get(name) or exact.get(name.lower()) or fuzzy.get(_fuzzy_key(name)) or []
+        results.append((e, found))
+    return results
+
 
 # ---------------------------------------------------------------------------
 # UI Constants
 # ---------------------------------------------------------------------------
-OK_GREEN   = "#5a9e5a"
-MISS_RED   = "#b05050"
-WARN_YEL   = "#b09040"
+OK_GREEN = "#5a9e5a"
+MISS_RED = "#d06060"
 
-COL_STATUS   = 0
-COL_NODE     = 1
-COL_TYPE     = 2
-COL_PARM     = 3
-COL_PATH     = 4
-COL_ACTIONS  = 5
-NUM_COLS     = 6
-COL_HEADERS  = ["", "Node", "Type", "Parm", "Path", "Actions"]
+COL_STATUS, COL_NODE, COL_PARM, COL_PATH, COL_ACTIONS = range(5)
+COL_HEADERS = ["", "Node", "Parm", "Path", "Actions"]
+
+MODE_ALL, MODE_MISSING, MODE_FOUND = range(3)
+
+
+def _plural(n, word="path"):
+    return f"{n} {word}{'' if n == 1 else 's'}"
+
 
 # ---------------------------------------------------------------------------
 # Delegates and UI Classes
@@ -307,8 +554,10 @@ class PathDelegate(QtWidgets.QStyledItemDelegate):
             base_color = default_text_color
         elif exists is False:
             base_color = QtGui.QColor(MISS_RED)
-        else:
-            base_color = QtGui.QColor(WARN_YEL)
+        else:  # output file
+            base_color = option.palette.color(QtGui.QPalette.ColorRole.PlaceholderText)
+        if option.state & QtWidgets.QStyle.StateFlag.State_Selected:
+            base_color = option.palette.color(QtGui.QPalette.ColorRole.HighlightedText)
 
         spans = []
         if pattern and text:
@@ -395,29 +644,11 @@ class PathDelegate(QtWidgets.QStyledItemDelegate):
 
         painter.restore()
 
-    def initStyleOption(self, option, index):
-        super().initStyleOption(option, index)
-        exists = index.data(QtCore.Qt.ItemDataRole.UserRole)
-        default_text_color = option.palette.color(QtGui.QPalette.ColorRole.Text)
-        
-        if exists is True:
-            option.palette.setColor(QtGui.QPalette.ColorRole.Text, default_text_color)
-        elif exists is False:
-            option.palette.setColor(QtGui.QPalette.ColorRole.Text, QtGui.QColor(MISS_RED))
-        else:
-            option.palette.setColor(QtGui.QPalette.ColorRole.Text, QtGui.QColor(WARN_YEL))
-
 
 class ActionsDelegate(QtWidgets.QStyledItemDelegate):
     """
-    Paints the 'Browse' / reveal-folder buttons for the Actions column instead
-    of instantiating a real QWidget + QHBoxLayout + 2x QPushButton per row.
-
-    Building real widget trees for every row on every table repopulation
-    (i.e. every filter keystroke) is by far the most expensive part of the
-    old implementation. A delegate paints buttons directly with the style
-    engine and handles clicks itself, so repopulating the table no longer
-    constructs any widgets at all for this column.
+    Paints the 'Browse' / open-folder buttons for the Actions column instead of
+    creating real widgets per row, which made every filter keystroke slow.
     """
     BROWSE_WIDTH = 62
     REVEAL_WIDTH = 28
@@ -433,300 +664,376 @@ class ActionsDelegate(QtWidgets.QStyledItemDelegate):
         rect = option.rect.adjusted(self.MARGIN, 3, -self.MARGIN, -3)
         browse_rect = QtCore.QRect(rect.x(), rect.y(), self.BROWSE_WIDTH, rect.height())
         reveal_rect = QtCore.QRect(browse_rect.right() + self.SPACING, rect.y(),
-                                    self.REVEAL_WIDTH, rect.height())
-        return browse_rect, reveal_rect
+                                   self.REVEAL_WIDTH, rect.height())
+        return {"browse": browse_rect, "reveal": reveal_rect}
+
+    def _enabled(self, row, key):
+        e = self._window.entry_at(row)
+        if e is None or e["is_node_ref"]:
+            return False
+        return key == "reveal" or not e["read_only"]
 
     def paint(self, painter, option, index):
         style = option.widget.style() if option.widget else QtWidgets.QApplication.style()
 
-        # Draw the row background/selection state first, with no text.
         base_opt = QtWidgets.QStyleOptionViewItem(option)
         base_opt.text = ""
         style.drawControl(QtWidgets.QStyle.ControlElement.CE_ItemViewItem, base_opt, painter, option.widget)
 
-        row = index.row()
-        browse_rect, reveal_rect = self._rects(option)
-
-        for rect, label, icon, key in ((browse_rect, "Browse", None, "browse"),
-                                       (reveal_rect, "", "BUTTONS_folder", "reveal")):
+        State = QtWidgets.QStyle.StateFlag
+        for key, rect in self._rects(option).items():
             btn_opt = QtWidgets.QStyleOptionButton()
             btn_opt.rect = rect
-            btn_opt.text = label
-            if icon:
-                btn_opt.icon = get_icon(icon)
+            btn_opt.palette = option.palette
+            if key == "browse":
+                btn_opt.text = "Browse"
+            else:
+                btn_opt.icon = get_icon("BUTTONS_folder")
                 btn_opt.iconSize = QtCore.QSize(16, 16)
-            btn_opt.state = QtWidgets.QStyle.StateFlag.State_Enabled
-            btn_opt.state |= (
-                QtWidgets.QStyle.StateFlag.State_Sunken
-                if self._pressed == (row, key)
-                else QtWidgets.QStyle.StateFlag.State_Raised
-            )
+            btn_opt.state = State.State_None
+            if self._enabled(index.row(), key):
+                btn_opt.state |= State.State_Enabled
+            btn_opt.state |= (State.State_Sunken if self._pressed == (index.row(), key)
+                              else State.State_Raised)
+            painter.save()
+            if not btn_opt.state & State.State_Enabled:
+                painter.setOpacity(0.35)
             style.drawControl(QtWidgets.QStyle.ControlElement.CE_PushButton, btn_opt, painter, option.widget)
+            painter.restore()
 
     def editorEvent(self, event, model, option, index):
         if event.type() not in (QtCore.QEvent.Type.MouseButtonPress, QtCore.QEvent.Type.MouseButtonRelease):
             return False
+        if event.button() != QtCore.Qt.MouseButton.LeftButton:
+            return False
 
         row = index.row()
-        browse_rect, reveal_rect = self._rects(option)
-        pos = event.pos()
+        pos = event.position().toPoint()
+        hit = next((key for key, rect in self._rects(option).items()
+                    if rect.contains(pos) and self._enabled(row, key)), None)
         view = option.widget
 
         if event.type() == QtCore.QEvent.Type.MouseButtonPress:
-            if browse_rect.contains(pos):
-                self._pressed = (row, "browse")
-            elif reveal_rect.contains(pos):
-                self._pressed = (row, "reveal")
-            else:
-                self._pressed = None
-            if view and self._pressed:
-                view.viewport().update(option.rect)
-            return bool(self._pressed)
+            self._pressed = (row, hit) if hit else None
+            if view:
+                view.viewport().update()
+            return hit is not None
 
-        # MouseButtonRelease
         pressed, self._pressed = self._pressed, None
         if view:
-            view.viewport().update(option.rect)
-        if not pressed or pressed[0] != row:
+            view.viewport().update()
+        if hit is None or pressed != (row, hit):
             return False
-        if pressed[1] == "browse" and browse_rect.contains(pos):
+        if hit == "browse":
             self._window._browse_single(row)
-            return True
-        if pressed[1] == "reveal" and reveal_rect.contains(pos):
+        else:
             self._window._reveal_in_explorer(row)
-            return True
-        return False
+        return True
 
 
 class AXReferenceManagerWindow(QtWidgets.QWidget):
     def __init__(self, parent=None):
         super().__init__(parent)
         self.setWindowTitle("AX Reference Manager")
-        self.resize(1200, 650)
-        
+        self.resize(1000, 600)
 
         self._entries = []
         self._filtered = []
-        self._selected_rows = []
         self._find_pattern = None
-        self._replace_str  = None
+        self._replace_str = None
         self._last_hou_selection = set()
-        self._show_absolute = False
-        self._solo_mode = False
-
-        self._build_ui()
-        self.refresh()
+        self._unchecked_types = set()
+        self._sort_col = None
+        self._sort_desc = False
+        self._failures = []
 
         self._sel_timer = QtCore.QTimer(self)
         self._sel_timer.setInterval(300)
         self._sel_timer.timeout.connect(self._sync_houdini_selection)
-        self._sel_timer.start()
 
-        # Debounce the text search: typing fires this on every keystroke, but
-        # we only want to actually re-filter + repaint once typing pauses.
+        # Re-filter once typing pauses, not on every keystroke.
         self._search_timer = QtCore.QTimer(self)
         self._search_timer.setSingleShot(True)
         self._search_timer.setInterval(150)
         self._search_timer.timeout.connect(self._apply_filter)
 
-    def _on_search_text_changed(self, _text):
-        self._search_timer.start()
+        self._build_ui()
+        self._build_shortcuts()
+        self.refresh()
+        self._sel_timer.start()
+
+    # -- UI construction ----------------------------------------------------
+    def _button(self, text, slot, tip, icon=None):
+        btn = QtWidgets.QPushButton(text)
+        if icon:
+            btn.setIcon(get_icon(icon))
+        btn.setToolTip(tip)
+        btn.clicked.connect(lambda *_: slot())
+        return btn
 
     def _build_ui(self):
-        root_layout = QtWidgets.QVBoxLayout(self)
-        root_layout.setContentsMargins(0, 0, 0, 0)
-        root_layout.setSpacing(0)
+        root = QtWidgets.QVBoxLayout(self)
+        root.setContentsMargins(6, 6, 6, 6)
+        root.setSpacing(5)
 
-        # ---- header toolbar ----
-        header = QtWidgets.QWidget()
-        header.setObjectName("header")
-        h_lay = QtWidgets.QHBoxLayout(header)
-        h_lay.setContentsMargins(6, 4, 6, 4)
-        h_lay.setSpacing(4)
-
-        title = QtWidgets.QLabel("AX Reference Manager")
-        title.setStyleSheet("font-size:13px; font-weight:bold;")
-        h_lay.addWidget(title)
-
+        # ---- filter rows ----
+        row = QtWidgets.QHBoxLayout()
+        row.setSpacing(4)
         self.search_box = QtWidgets.QLineEdit()
-        self.search_box.setPlaceholderText("Filter by node name, type, or path …")
-        self.search_box.setFixedWidth(320)
-        self.search_box.textChanged.connect(self._on_search_text_changed)
-        h_lay.addWidget(self.search_box)
+        self.search_box.setPlaceholderText("Filter by node, type or path…")
+        self.search_box.setToolTip("Show only rows that contain this text (Ctrl+F)")
+        self.search_box.setClearButtonEnabled(True)
+        self.search_box.textChanged.connect(lambda *_: self._search_timer.start())
+        row.addWidget(self.search_box, 1)
 
-        self.filter_combo = QtWidgets.QComboBox()
-        self.filter_combo.addItems(["All nodes", "Missing only", "Found only"])
-        self.filter_combo.currentIndexChanged.connect(self._apply_filter)
-        h_lay.addWidget(self.filter_combo)
-
-        self.type_filter_btn = QtWidgets.QPushButton(get_icon("BUTTONS_filter"), "Type: All")
-        self.type_filter_btn.setToolTip("Filter by node type")
-        self.type_filter_btn.setFixedWidth(130)
-        self.type_filter_btn.clicked.connect(self._show_type_filter_popup)
-        h_lay.addWidget(self.type_filter_btn)
+        self.type_filter_btn = self._button(
+            "Type: All", self._show_type_filter_popup, "Choose which node types to list", "BUTTONS_filter")
+        row.addWidget(self.type_filter_btn)
 
         self.btn_solo = QtWidgets.QPushButton(get_icon("BUTTONS_solo"), "Solo")
         self.btn_solo.setCheckable(True)
-        self.btn_solo.setChecked(False)
-        self.btn_solo.setToolTip("Show only paths inside the currently selected node(s)")
-        self.btn_solo.toggled.connect(self._on_solo_toggled)
-        h_lay.addWidget(self.btn_solo)
+        self.btn_solo.setToolTip("List only paths on or inside the nodes selected in Houdini")
+        self.btn_solo.toggled.connect(lambda *_: self._apply_filter())
+        row.addWidget(self.btn_solo)
 
-        # Popup panel 
+        row.addWidget(self._button("Refresh", self._on_refresh_clicked,
+                                   "Scan the scene again (F5)", "BUTTONS_reload"))
+        root.addLayout(row)
+
+        row = QtWidgets.QHBoxLayout()
+        row.setSpacing(4)
+        self._mode_group = QtWidgets.QButtonGroup(self)
+        self._mode_group.setExclusive(True)
+        for mode, tip in ((MODE_ALL, "List every path"),
+                          (MODE_MISSING, "List only files that don't exist"),
+                          (MODE_FOUND, "List only files that exist")):
+            btn = QtWidgets.QPushButton()
+            btn.setCheckable(True)
+            btn.setChecked(mode == MODE_ALL)
+            btn.setToolTip(tip)
+            self._mode_group.addButton(btn, mode)
+            row.addWidget(btn)
+        self._mode_group.idClicked.connect(lambda *_: self._apply_filter())
+        row.addStretch()
+
+        self.outputs_cb = QtWidgets.QCheckBox("Outputs")
+        self.outputs_cb.setToolTip("Also list files the scene writes, such as renders and caches")
+        self.outputs_cb.toggled.connect(lambda *_: self._apply_filter())
+        row.addWidget(self.outputs_cb)
+
+        self.abs_view_cb = QtWidgets.QCheckBox("Absolute paths")
+        self.abs_view_cb.setToolTip("Display full paths instead of $VARIABLES. Parameters don't change.")
+        self.abs_view_cb.toggled.connect(lambda *_: self._apply_filter())
+        row.addWidget(self.abs_view_cb)
+        root.addLayout(row)
+
+        self._build_type_popup()
+        self._build_table()
+        root.addWidget(self.table, 1)
+        self._build_find_replace(root)
+
+        # ---- action bar ----
+        row = QtWidgets.QHBoxLayout()
+        row.setSpacing(4)
+        self.selection_label = QtWidgets.QLabel()
+        self.selection_label.setStyleSheet("font-weight:bold;")
+        row.addWidget(self.selection_label)
+        row.addStretch()
+
+        self.btn_relink = self._button(
+            "Relink…", self._relink_selected,
+            "One row: pick a new file. Several rows: move them to a new folder.")
+        self.btn_repath = self._button(
+            "Repath Folder…", self._repath_folder,
+            "Swap an old folder for a new one in the selected rows, or in all missing rows if none are selected")
+        self.btn_search = self._button(
+            "Search Directory…", self._search_in_directory,
+            "Look for the selected files, or all missing files, in a folder and its subfolders")
+        for btn in (self.btn_relink, self.btn_repath, self.btn_search):
+            row.addWidget(btn)
+
+        self.btn_more = QtWidgets.QPushButton("More")
+        menu = QtWidgets.QMenu(self.btn_more)
+        menu.setToolTipsVisible(True)
+        act = menu.addAction("Make Absolute", self._make_absolute)
+        act.setToolTip("Replace $VARIABLES with full paths. Frame and UDIM tokens are kept.")
+        act = menu.addAction("Make Relative", self._make_relative)
+        act.setToolTip("Replace the start of full paths with $HIP, $JOB or another matching variable")
+        self.btn_more.setMenu(menu)
+        row.addWidget(self.btn_more)
+        root.addLayout(row)
+
+        # ---- result line ----
+        self.status_label = QtWidgets.QLabel()
+        self.status_label.setTextFormat(QtCore.Qt.TextFormat.RichText)
+        self.status_label.setSizePolicy(QtWidgets.QSizePolicy.Policy.Ignored,
+                                        QtWidgets.QSizePolicy.Policy.Preferred)
+        self.status_label.linkActivated.connect(lambda *_: self._show_failures())
+        root.addWidget(self.status_label)
+
+    def _build_type_popup(self):
         self._type_popup = QtWidgets.QFrame(self, QtCore.Qt.WindowType.Popup)
-        popup_lay = QtWidgets.QVBoxLayout(self._type_popup)
-        popup_lay.setContentsMargins(4, 4, 4, 4)
-        popup_lay.setSpacing(4)
-
-        popup_top = QtWidgets.QHBoxLayout()
-        btn_all  = QtWidgets.QPushButton("All")
-        btn_none = QtWidgets.QPushButton("None")
-        btn_all.setFixedHeight(20)
-        btn_none.setFixedHeight(20)
-        btn_all.clicked.connect(self._type_filter_select_all)
-        btn_none.clicked.connect(self._type_filter_select_none)
-        popup_top.addWidget(btn_all)
-        popup_top.addWidget(btn_none)
-        popup_lay.addLayout(popup_top)
-
+        lay = QtWidgets.QVBoxLayout(self._type_popup)
+        lay.setContentsMargins(4, 4, 4, 4)
+        lay.setSpacing(4)
+        top = QtWidgets.QHBoxLayout()
+        top.addWidget(self._button("All", lambda: self._set_all_types(True), "List every node type"))
+        top.addWidget(self._button("None", lambda: self._set_all_types(False), "Clear all node types"))
+        lay.addLayout(top)
         self._type_list = QtWidgets.QListWidget()
         self._type_list.setSelectionMode(QtWidgets.QAbstractItemView.SelectionMode.NoSelection)
         self._type_list.setFixedWidth(220)
         self._type_list.itemChanged.connect(self._on_type_filter_changed)
-        popup_lay.addWidget(self._type_list)
+        lay.addWidget(self._type_list)
         self._type_popup.hide()
 
-        h_lay.addStretch()
-
-        btn_refresh = QtWidgets.QPushButton(get_icon("BUTTONS_reload"), "Refresh")
-        btn_refresh.setToolTip("Re-scan the scene graph")
-        btn_refresh.clicked.connect(self.refresh)
-        h_lay.addWidget(btn_refresh)
-
-        btn_relink_sel = QtWidgets.QPushButton(get_icon("BUTTONS_link"), "Relink Selected")
-        btn_relink_sel.setToolTip("Pick a file for each selected row")
-        btn_relink_sel.clicked.connect(self._relink_selected)
-        h_lay.addWidget(btn_relink_sel)
-
-        btn_search_dir = QtWidgets.QPushButton(get_icon("BUTTONS_search"), "Search in Dir")
-        btn_search_dir.setToolTip("Search a directory tree and relink by filename")
-        btn_search_dir.clicked.connect(self._search_in_directory)
-        h_lay.addWidget(btn_search_dir)
-
-        btn_make_abs = QtWidgets.QPushButton("Make Absolute")
-        btn_make_abs.setToolTip("Expand $VARIABLES to full paths in selected rows")
-        btn_make_abs.clicked.connect(self._make_absolute)
-        h_lay.addWidget(btn_make_abs)
-
-        btn_make_rel = QtWidgets.QPushButton("Make Relative")
-        btn_make_rel.setToolTip("Replace path prefixes with the best matching $VARIABLE")
-        btn_make_rel.clicked.connect(self._make_relative)
-        h_lay.addWidget(btn_make_rel)
-
-        self.btn_abs_view = QtWidgets.QPushButton("Show Absolute Paths")
-        self.btn_abs_view.setCheckable(True)
-        self.btn_abs_view.setChecked(False)
-        self.btn_abs_view.setToolTip("Toggle between raw ($VAR) and expanded absolute paths")
-        self.btn_abs_view.toggled.connect(self._on_abs_view_toggled)
-        h_lay.addWidget(self.btn_abs_view)
-
-        root_layout.addWidget(header)
-
-        # ---- find / replace bar ----
-        self._fr_bar = QtWidgets.QWidget()
-        self._fr_bar.setObjectName("fr_bar")
-        fr_lay = QtWidgets.QHBoxLayout(self._fr_bar)
-        fr_lay.setContentsMargins(6, 0, 6, 4)
-        fr_lay.setSpacing(4)
-
-        fr_lay.addWidget(QtWidgets.QLabel("Find:"))
-        self.find_edit = QtWidgets.QLineEdit()
-        self.find_edit.setPlaceholderText("search string  (wildcards: * and ?)")
-        self.find_edit.setFixedWidth(280)
-        self.find_edit.textChanged.connect(self._on_find_changed)
-        fr_lay.addWidget(self.find_edit)
-
-        fr_lay.addWidget(QtWidgets.QLabel("Replace:"))
-        self.replace_edit = QtWidgets.QLineEdit()
-        self.replace_edit.setPlaceholderText("replacement string")
-        self.replace_edit.setFixedWidth(280)
-        self.replace_edit.textChanged.connect(self._on_replace_changed)
-        fr_lay.addWidget(self.replace_edit)
-
-        self.match_case_cb = QtWidgets.QCheckBox("Case sensitive")
-        self.match_case_cb.stateChanged.connect(self._on_find_changed)
-        fr_lay.addWidget(self.match_case_cb)
-
-        self._match_label = QtWidgets.QLabel("")
-        self._match_label.setStyleSheet("font-size:11px; min-width:80px;")
-        fr_lay.addWidget(self._match_label)
-
-        fr_lay.addStretch()
-
-        btn_replace_sel = QtWidgets.QPushButton("Replace in Selected")
-        btn_replace_sel.setToolTip("Apply find→replace to selected rows only")
-        btn_replace_sel.clicked.connect(self._replace_selected)
-        fr_lay.addWidget(btn_replace_sel)
-
-        btn_replace_all = QtWidgets.QPushButton("Replace All")
-        btn_replace_all.setToolTip("Apply find→replace to all visible rows")
-        btn_replace_all.clicked.connect(self._replace_all)
-        fr_lay.addWidget(btn_replace_all)
-
-        root_layout.addWidget(self._fr_bar)
-
-        # ---- table ----
-        self.table = QtWidgets.QTableWidget(0, NUM_COLS)
+    def _build_table(self):
+        self.table = QtWidgets.QTableWidget(0, len(COL_HEADERS))
         self.table.setHorizontalHeaderLabels(COL_HEADERS)
-        self.table.horizontalHeader().setStretchLastSection(False)
-        self.table.horizontalHeader().setSectionResizeMode(COL_PATH, QtWidgets.QHeaderView.ResizeMode.Stretch)
-        self.table.horizontalHeader().setSectionResizeMode(COL_NODE, QtWidgets.QHeaderView.ResizeMode.ResizeToContents)
-        self.table.horizontalHeader().setSectionResizeMode(COL_TYPE, QtWidgets.QHeaderView.ResizeMode.ResizeToContents)
-        self.table.horizontalHeader().setSectionResizeMode(COL_PARM, QtWidgets.QHeaderView.ResizeMode.ResizeToContents)
-        self.table.horizontalHeader().setSectionResizeMode(COL_ACTIONS, QtWidgets.QHeaderView.ResizeMode.Fixed)
-        self.table.setColumnWidth(COL_STATUS, 22)
-        self.table.setColumnWidth(COL_ACTIONS, 130)
         self.table.verticalHeader().setVisible(False)
+        self.table.verticalHeader().setDefaultSectionSize(30)
         self.table.setSelectionBehavior(QtWidgets.QAbstractItemView.SelectionBehavior.SelectRows)
         self.table.setAlternatingRowColors(True)
         self.table.setShowGrid(False)
+        self.table.setWordWrap(False)
+        self.table.setTextElideMode(QtCore.Qt.TextElideMode.ElideMiddle)
         self.table.setEditTriggers(QtWidgets.QAbstractItemView.EditTrigger.NoEditTriggers)
+
+        Mode = QtWidgets.QHeaderView.ResizeMode
+        header = self.table.horizontalHeader()
+        header.setStretchLastSection(False)
+        header.setMinimumSectionSize(24)
+        header.setDefaultAlignment(QtCore.Qt.AlignmentFlag.AlignLeft | QtCore.Qt.AlignmentFlag.AlignVCenter)
+        for col, mode, width in ((COL_STATUS, Mode.Fixed, 26), (COL_NODE, Mode.Interactive, 180),
+                                 (COL_PARM, Mode.Interactive, 80), (COL_PATH, Mode.Stretch, None),
+                                 (COL_ACTIONS, Mode.Fixed, 104)):
+            header.setSectionResizeMode(col, mode)
+            if width:
+                self.table.setColumnWidth(col, width)
+        # Rows map to self._filtered by index, so that list is what gets
+        # sorted. Qt's own sorting would break the mapping.
+        header.setSectionsClickable(True)
+        header.sectionClicked.connect(self._on_header_clicked)
+
         self.table.setItemDelegateForColumn(COL_PATH, PathDelegate(self.table))
         self.table.setItemDelegateForColumn(COL_ACTIONS, ActionsDelegate(self, self.table))
         self.table.doubleClicked.connect(self._on_double_click)
+        self.table.itemSelectionChanged.connect(self._update_action_bar)
         self.table.setContextMenuPolicy(QtCore.Qt.ContextMenuPolicy.CustomContextMenu)
         self.table.customContextMenuRequested.connect(self._context_menu)
-        root_layout.addWidget(self.table, 1)
 
-        # ---- status bar ----
-        status_bar = QtWidgets.QWidget()
-        status_bar.setFixedHeight(22)
-        status_lay = QtWidgets.QHBoxLayout(status_bar)
-        status_lay.setContentsMargins(8, 0, 8, 0)
-        self.status_label = QtWidgets.QLabel("")
-        self.status_label.setStyleSheet("font-size:11px;")
-        status_lay.addWidget(self.status_label)
-        root_layout.addWidget(status_bar)
+        self._empty_label = QtWidgets.QLabel()
+        self._empty_label.setAlignment(QtCore.Qt.AlignmentFlag.AlignCenter)
+        self._empty_label.setWordWrap(True)
+        self._empty_label.setAttribute(QtCore.Qt.WidgetAttribute.WA_TransparentForMouseEvents)
+        QtWidgets.QVBoxLayout(self.table.viewport()).addWidget(self._empty_label)
 
-    def _on_solo_toggled(self, checked):
-        self._solo_mode = checked
-        self._apply_filter()
+    def _build_find_replace(self, root):
+        self.fr_toggle = QtWidgets.QToolButton()
+        self.fr_toggle.setText("Find / Replace   Ctrl+H")
+        self.fr_toggle.setCheckable(True)
+        self.fr_toggle.setAutoRaise(True)
+        self.fr_toggle.setArrowType(QtCore.Qt.ArrowType.RightArrow)
+        self.fr_toggle.setToolButtonStyle(QtCore.Qt.ToolButtonStyle.ToolButtonTextBesideIcon)
+        self.fr_toggle.toggled.connect(self._on_find_panel_toggled)
+        root.addWidget(self.fr_toggle)
 
+        self._fr_bar = QtWidgets.QWidget()
+        grid = QtWidgets.QGridLayout(self._fr_bar)
+        grid.setContentsMargins(0, 0, 0, 0)
+        grid.setSpacing(4)
+
+        self.find_edit = QtWidgets.QLineEdit()
+        self.find_edit.setPlaceholderText("Find (* and ? are wildcards)")
+        self.find_edit.textChanged.connect(lambda *_: self._on_find_changed())
+        self.replace_edit = QtWidgets.QLineEdit()
+        self.replace_edit.setPlaceholderText("Replace with")
+        self.replace_edit.textChanged.connect(lambda *_: self._on_find_changed())
+        grid.addWidget(self.find_edit, 0, 0)
+        grid.addWidget(self.replace_edit, 0, 1)
+
+        row = QtWidgets.QHBoxLayout()
+        row.setSpacing(4)
+        self.match_case_cb = QtWidgets.QCheckBox("Case sensitive")
+        self.match_case_cb.toggled.connect(lambda *_: self._on_find_changed())
+        row.addWidget(self.match_case_cb)
+        self._match_label = QtWidgets.QLabel()
+        row.addWidget(self._match_label)
+        row.addStretch()
+        self.btn_replace_sel = self._button("Replace in Selected", self._replace_selected,
+                                            "Replace the text in the selected rows")
+        self.btn_replace_all = self._button("Replace All", self._replace_all,
+                                            "Replace the text in every listed row")
+        row.addWidget(self.btn_replace_sel)
+        row.addWidget(self.btn_replace_all)
+        grid.addLayout(row, 1, 0, 1, 2)
+        self._fr_bar.hide()
+        root.addWidget(self._fr_bar)
+
+    def _build_shortcuts(self):
+        Ctx = QtCore.Qt.ShortcutContext
+        for widget, keys, slot, ctx in (
+            (self, "Ctrl+F", self._focus_filter, Ctx.WidgetWithChildrenShortcut),
+            (self, "Ctrl+H", self.fr_toggle.toggle, Ctx.WidgetWithChildrenShortcut),
+            (self, "F5", self._on_refresh_clicked, Ctx.WidgetWithChildrenShortcut),
+            (self.table, "Ctrl+C", self._copy_paths, Ctx.WidgetShortcut),
+            (self.table, "Return", self._select_nodes, Ctx.WidgetShortcut),
+            (self.table, "Enter", self._select_nodes, Ctx.WidgetShortcut),
+        ):
+            shortcut = QtGui.QShortcut(QtGui.QKeySequence(keys), widget)
+            shortcut.setContext(ctx)
+            shortcut.activated.connect(slot)
+
+    def _focus_filter(self):
+        self.search_box.setFocus()
+        self.search_box.selectAll()
+
+    # -- Messages -----------------------------------------------------------
+    def _show_result(self, text, failures=()):
+        self._failures = list(failures)
+        message = html.escape(text)
+        if self._failures:
+            n = len(self._failures)
+            reasons = {reason for _, reason in self._failures}
+            why = reasons.pop() if len(reasons) == 1 else "several reasons"
+            message += (f" <span style='color:{MISS_RED}'>{n} skipped: {html.escape(why)}.</span>"
+                        f" <a href='details' style='color:{MISS_RED}'>Details</a>")
+        self.status_label.setText(message)
+        self.status_label.setToolTip(text)
+
+    def _show_failures(self):
+        box = QtWidgets.QMessageBox(self)
+        box.setWindowTitle("Skipped paths")
+        lines = [f"{e['key']}\n    {reason}" for e, reason in self._failures]
+        box.setText(f"{_plural(len(lines))} not changed.")
+        box.setInformativeText("\n".join(lines[:10]) + ("\n…" if len(lines) > 10 else ""))
+        if len(lines) > 10:
+            box.setDetailedText("\n".join(lines))
+        box.exec()
+
+    def _confirm_all(self, action, entries):
+        answer = QtWidgets.QMessageBox.question(
+            self, action, f"{action} for all {_plural(len(entries), 'listed row')}?")
+        return answer == QtWidgets.QMessageBox.StandardButton.Yes
+
+    def _node_deleted(self):
+        self.refresh()
+        self._show_result("That node was deleted. The list is now up to date.")
+
+    # -- Scan and filter ----------------------------------------------------
     def refresh(self):
-        self.status_label.setText("Scanning scene …")
-        QtWidgets.QApplication.processEvents()
-        self._entries = collect_nodes()
+        QtWidgets.QApplication.setOverrideCursor(QtCore.Qt.CursorShape.WaitCursor)
         try:
-            self._last_hou_selection = {n.path() for n in hou.selectedNodes()}
-        except Exception:
-            self._last_hou_selection = set()
+            self._entries = collect_nodes()
+        finally:
+            QtWidgets.QApplication.restoreOverrideCursor()
+        self._last_hou_selection = {n.path() for n in hou.selectedNodes()}
         self._rebuild_type_list()
         self._apply_filter()
-        total = len(self._entries)
-        missing = sum(1 for e in self._entries if not e["exists"])
-        self.status_label.setText(
-            f"  {total} import nodes found  ·  {missing} missing paths  ·  {total - missing} OK"
-        )
+
+    def _on_refresh_clicked(self):
+        self.refresh()
+        self._show_result(f"Scan finished. {_plural(len(self._entries))} in the scene.")
 
     def closeEvent(self, event):
         self._sel_timer.stop()
@@ -740,695 +1047,684 @@ class AXReferenceManagerWindow(QtWidgets.QWidget):
         self._sel_timer.start()
         super().showEvent(event)
 
-    def _on_abs_view_toggled(self, checked):
-        self._show_absolute = checked
-        self._populate_table()
-
-    def _sync_houdini_selection(self):
-            try:
-                selected_paths = {n.path() for n in hou.selectedNodes()}
-            except Exception:
-                return
-
-            if selected_paths == self._last_hou_selection:
-                return
-            self._last_hou_selection = selected_paths
-
-            if self._solo_mode:
-                self._apply_filter()
-
-            self.table.blockSignals(True)
-            self.table.clearSelection()
-            for row in range(self.table.rowCount()):
-                if row >= len(self._filtered):
-                    break
-                try:
-                    if self._filtered[row]["node_path"] in selected_paths:
-                        self.table.selectRow(row)
-                except Exception:
-                    pass
-            self.table.blockSignals(False)
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        # In a narrow panel the path needs the room; the node tooltip has the parm.
+        self.table.setColumnHidden(COL_PARM, self.width() < 600)
 
     def _apply_filter(self):
-            text = self.search_box.text().lower()
-            mode = self.filter_combo.currentIndex()
+        selected = {e["key"] for e in self._selected_entries()}
+        text = self.search_box.text().lower()
+        solo = self.btn_solo.isChecked()
+        solo_paths = [n.path() for n in hou.selectedNodes()] if solo else []
 
-            checked_types = set()
-            for i in range(self._type_list.count()):
-                item = self._type_list.item(i)
-                if item.checkState() == QtCore.Qt.CheckState.Checked:
-                    checked_types.add(item.text())
-            all_types = {self._type_list.item(i).text() for i in range(self._type_list.count())}
-            type_filter_active = bool(all_types) and checked_types != all_types
+        def _passes(e):
+            if e["is_output"] and not self.outputs_cb.isChecked():
+                return False
+            if e["node_type"] in self._unchecked_types:
+                return False
+            if solo and not any(e["node_path"] == p or e["node_path"].startswith(p.rstrip("/") + "/")
+                                for p in solo_paths):
+                return False
+            return not text or text in e["_search_blob"]
 
-            solo_paths = [n.path() for n in hou.selectedNodes()] if self._solo_mode else []
+        # The counts follow every filter except the All/Missing/Found choice.
+        rows = [e for e in self._entries if _passes(e)]
+        missing = [e for e in rows if is_missing(e)]
+        found = [e for e in rows if e["exists"] and not e["is_output"]]
+        by_mode = {MODE_ALL: rows, MODE_MISSING: missing, MODE_FOUND: found}
+        for mode, label in ((MODE_ALL, "All"), (MODE_MISSING, "Missing"), (MODE_FOUND, "Found")):
+            btn = self._mode_group.button(mode)
+            btn.setText(f"{label} {len(by_mode[mode])}")
+            font = btn.font()
+            font.setBold(btn.isChecked())
+            btn.setFont(font)
 
-            self._filtered = []
-            for e in self._entries:
-                if mode == 1 and e["exists"]:
-                    continue
-                if mode == 2 and not e["exists"]:
-                    continue
-                if type_filter_active and e["node_type"] not in checked_types:
-                    continue
-                
-                if self._solo_mode:
-                    if not solo_paths:
-                        continue 
-                    e_path = e["node_path"]
-                    is_solo = any(e_path == sp or e_path.startswith(sp + "/") for sp in solo_paths)
-                    if not is_solo:
-                        continue
+        mode = self._mode_group.checkedId()
+        self._filtered = list(by_mode[mode])
+        self._sort_filtered()
 
-                if text and text not in e["_search_blob"]:
-                    continue
-                self._filtered.append(e)
+        if self._filtered:
+            self._empty_label.hide()
+        else:
+            if not self._entries:
+                message = "No file references in this scene"
+            elif solo and not solo_paths:
+                message = "Select a node in Houdini to use Solo"
+            elif mode == MODE_MISSING and rows:
+                message = "No missing files"
+            else:
+                message = "No paths match the current filters"
+            self._empty_label.setText(message)
+            self._empty_label.show()
 
-            self._populate_table()
+        self._populate_table(selected)
+        self._update_match_label()
 
-    def _populate_table(self):
+    def _display_path(self, e):
+        return e["expanded"] if self.abs_view_cb.isChecked() else e["raw"]
+
+    def _sort_filtered(self):
+        if self._sort_col is None:
+            return
+        keys = {
+            COL_STATUS: lambda e: 0 if is_missing(e) else 2 if e["is_output"] else 1,
+            COL_NODE:   lambda e: e["node_path"].lower(),
+            COL_PARM:   lambda e: e["parm_name"].lower(),
+            COL_PATH:   lambda e: self._display_path(e).lower(),
+        }
+        self._filtered.sort(key=keys[self._sort_col], reverse=self._sort_desc)
+
+    def _on_header_clicked(self, col):
+        if col != COL_ACTIONS:
+            self._sort_desc = not self._sort_desc if col == self._sort_col else False
+            self._sort_col = col
+        header = self.table.horizontalHeader()
+        header.setSortIndicatorShown(self._sort_col is not None)
+        if self._sort_col is not None:
+            Order = QtCore.Qt.SortOrder
+            header.setSortIndicator(
+                self._sort_col, Order.DescendingOrder if self._sort_desc else Order.AscendingOrder)
+        self._apply_filter()
+
+    def _populate_table(self, selected_keys):
         v_scroll = self.table.verticalScrollBar().value()
+        Item = QtWidgets.QTableWidgetItem
+        neutral = self.palette().color(QtGui.QPalette.ColorRole.PlaceholderText)
 
-        # Freeze repaint/layout while we rebuild: setUpdatesEnabled(False)
-        # avoids a repaint per row, and blockSignals avoids selection-changed
-        # storms while rows are cleared/recreated.
         self.table.setUpdatesEnabled(False)
         self.table.blockSignals(True)
         try:
-            # A single setRowCount (+ clearContents) is far cheaper than
-            # setRowCount(0) followed by N insertRow() calls, since insertRow
-            # triggers a model layout pass on every call.
+            self.table.clearSelection()
             self.table.clearContents()
             self.table.setRowCount(len(self._filtered))
+            for row, e in enumerate(self._filtered):
+                if e["is_output"]:
+                    symbol, color, tip = "●", neutral, "Output file, written by this node"
+                elif e["exists"]:
+                    symbol, color, tip = "●", QtGui.QColor(OK_GREEN), "File found"
+                else:
+                    symbol, color, tip = "✕", QtGui.QColor(MISS_RED), "File not found"
+                status = Item(symbol)
+                status.setForeground(color)
+                status.setTextAlignment(QtCore.Qt.AlignmentFlag.AlignCenter)
+                status.setToolTip(tip)
+                self.table.setItem(row, COL_STATUS, status)
 
-            accent_color = self.palette().color(QtGui.QPalette.ColorRole.Highlight)
+                node_item = Item(e["node_path"])
+                node_item.setToolTip(f"{e['node_path']}\nType: {e['node_type']}\nParameter: {e['parm_name']}\n"
+                                     "Double-click to select the node")
+                self.table.setItem(row, COL_NODE, node_item)
 
-            for row_idx, e in enumerate(self._filtered):
-                dot = QtWidgets.QTableWidgetItem("●")
-                dot.setForeground(QtGui.QColor(OK_GREEN if e["exists"] else MISS_RED))
-                dot.setTextAlignment(QtCore.Qt.AlignmentFlag.AlignCenter)
-                dot.setToolTip("File found" if e["exists"] else "File NOT found")
-                self.table.setItem(row_idx, COL_STATUS, dot)
+                parm_item = Item(e["parm_name"])
+                parm_tip = e["parm_name"]
+                if e["edit_key"] != e["key"]:
+                    parm_tip += f"\nLinked to {e['edit_key']}. Edits change that parameter."
+                parm_item.setToolTip(parm_tip)
+                self.table.setItem(row, COL_PARM, parm_item)
 
-                node_item = QtWidgets.QTableWidgetItem(e["node_path"])
-                node_item.setForeground(accent_color)
-                node_item.setToolTip("Double-click to select node in Houdini")
-                self.table.setItem(row_idx, COL_NODE, node_item)
+                path_item = Item(self._display_path(e))
+                path_item.setData(QtCore.Qt.ItemDataRole.UserRole,
+                                  None if e["is_output"] else e["exists"])
+                path_item.setToolTip("\n".join(filter(None, (e["raw"], e["expanded"], e["read_only"]))))
+                self.table.setItem(row, COL_PATH, path_item)
 
-                self.table.setItem(row_idx, COL_TYPE, QtWidgets.QTableWidgetItem(e["node_type"]))
-
-                parm_item = QtWidgets.QTableWidgetItem(e["parm_name"])
-                self.table.setItem(row_idx, COL_PARM, parm_item)
-
-                path_display = e["expanded"] if self._show_absolute else e["raw"]
-                path_item = QtWidgets.QTableWidgetItem(path_display)
-                path_item.setData(QtCore.Qt.ItemDataRole.UserRole, e["exists"])
-                path_item.setToolTip(e["raw"] if self._show_absolute else e["expanded"])
-                self.table.setItem(row_idx, COL_PATH, path_item)
-
-                # No widget/layout/buttons here anymore — ActionsDelegate
-                # paints the "Browse" / reveal-folder buttons for this cell
-                # and handles their clicks. An empty item is enough to give
-                # the delegate an index and tooltip to draw against.
-                actions_item = QtWidgets.QTableWidgetItem()
-                actions_item.setFlags(QtCore.Qt.ItemFlag.ItemIsEnabled)
-                actions_item.setToolTip("Browse: pick a new file · Folder: open containing folder")
-                self.table.setItem(row_idx, COL_ACTIONS, actions_item)
-
-                self.table.setRowHeight(row_idx, 30)
+                actions = Item()
+                actions.setFlags(QtCore.Qt.ItemFlag.ItemIsEnabled)
+                actions.setToolTip(
+                    blocked_reason(e) or "Browse: pick a new file\nFolder icon: open the containing folder")
+                self.table.setItem(row, COL_ACTIONS, actions)
+            self._select_rows(i for i, e in enumerate(self._filtered) if e["key"] in selected_keys)
         finally:
             self.table.blockSignals(False)
             self.table.setUpdatesEnabled(True)
 
         self.table.verticalScrollBar().setValue(v_scroll)
+        self._update_action_bar()
 
+    # -- Selection ----------------------------------------------------------
+    def entry_at(self, row):
+        return self._filtered[row] if 0 <= row < len(self._filtered) else None
+
+    def _selected_entries(self):
+        rows = sorted({idx.row() for idx in self.table.selectedIndexes()})
+        return [self._filtered[r] for r in rows if r < len(self._filtered)]
+
+    def _select_rows(self, rows):
+        Flag = QtCore.QItemSelectionModel.SelectionFlag
+        model = self.table.selectionModel()
+        for row in rows:
+            model.select(self.table.model().index(row, COL_NODE), Flag.Select | Flag.Rows)
+
+    def _targets(self):
+        """Selected rows, or the listed missing files if nothing is selected."""
+        return self._selected_entries() or [
+            e for e in self._filtered if is_missing(e) and not blocked_reason(e)]
+
+    def _split_targets(self):
+        """Targets as (editable entries, [(entry, reason), ...])."""
+        targets = self._targets()
+        skipped = [(e, blocked_reason(e)) for e in targets if blocked_reason(e)]
+        editable = [e for e in targets if not blocked_reason(e)]
+        if not editable:
+            self._show_result("No paths changed.", skipped)
+        return editable, skipped
+
+    def _update_action_bar(self):
+        count = len(self._selected_entries())
+        self.selection_label.setText(f"{count} selected" if count else "")
+        self.btn_relink.setEnabled(count > 0)
+        self.btn_replace_sel.setEnabled(count > 0)
+        self.btn_replace_all.setEnabled(bool(self._filtered))
+        self.btn_more.setEnabled(bool(self._filtered))
+        has_targets = bool(self._targets())
+        self.btn_repath.setEnabled(has_targets)
+        self.btn_search.setEnabled(has_targets)
+
+    def _sync_houdini_selection(self):
+        try:
+            selected = {n.path() for n in hou.selectedNodes()}
+        except hou.Error:
+            return
+        if selected == self._last_hou_selection:
+            return
+        self._last_hou_selection = selected
+        if self.btn_solo.isChecked():
+            self._apply_filter()
+
+        rows = [i for i, e in enumerate(self._filtered) if e["node_path"] in selected]
+        if rows:
+            self.table.blockSignals(True)
+            self.table.clearSelection()
+            self._select_rows(rows)
+            self.table.blockSignals(False)
+            self._update_action_bar()
+
+    def _select_nodes(self):
+        entries = self._selected_entries()
+        if not entries:
+            return
+        try:
+            hou.clearAllSelected()
+            for e in entries:
+                e["node"].setSelected(True)
+            pane = hou.ui.paneTabOfType(hou.paneTabType.NetworkEditor)
+            if pane:
+                pane.cd(entries[0]["node"].parent().path())
+                pane.homeToSelection()
+        except hou.ObjectWasDeleted:
+            self._node_deleted()
+        except hou.Error as ex:
+            self._show_result(f"Could not select the node: {ex}")
+
+    def _on_double_click(self, index):
+        if index.column() != COL_ACTIONS:
+            self._select_nodes()
+
+    # -- Type filter --------------------------------------------------------
     def _rebuild_type_list(self):
-        previously_checked = set()
-        for i in range(self._type_list.count()):
-            item = self._type_list.item(i)
-            if item.checkState() == QtCore.Qt.CheckState.Checked:
-                previously_checked.add(item.text())
-
-        all_types = sorted({e["node_type"] for e in self._entries})
-
+        types = sorted({e["node_type"] for e in self._entries})
         self._type_list.blockSignals(True)
         self._type_list.clear()
-        for t in all_types:
+        for t in types:
             item = QtWidgets.QListWidgetItem(t)
             item.setFlags(item.flags() | QtCore.Qt.ItemFlag.ItemIsUserCheckable)
-            state = QtCore.Qt.CheckState.Checked if (
-                not previously_checked or t in previously_checked
-            ) else QtCore.Qt.CheckState.Unchecked
-            item.setCheckState(state)
+            item.setCheckState(QtCore.Qt.CheckState.Unchecked if t in self._unchecked_types
+                               else QtCore.Qt.CheckState.Checked)
             self._type_list.addItem(item)
-        self._type_list.setFixedHeight(min(len(all_types), 15) * 24 + 8)
+        self._type_list.setFixedHeight(max(1, min(len(types), 15)) * 24 + 8)
         self._type_list.blockSignals(False)
         self._update_type_btn_label()
 
     def _show_type_filter_popup(self):
         btn = self.type_filter_btn
-        pos = btn.mapToGlobal(QtCore.QPoint(0, btn.height()))
-        self._type_popup.move(pos)
+        self._type_popup.move(btn.mapToGlobal(QtCore.QPoint(0, btn.height())))
         self._type_popup.show()
         self._type_popup.raise_()
 
-    def _on_type_filter_changed(self):
+    def _on_type_filter_changed(self, *_):
+        # Remember what was switched off, so types that appear later are listed.
+        for i in range(self._type_list.count()):
+            item = self._type_list.item(i)
+            if item.checkState() == QtCore.Qt.CheckState.Checked:
+                self._unchecked_types.discard(item.text())
+            else:
+                self._unchecked_types.add(item.text())
         self._update_type_btn_label()
         self._apply_filter()
 
     def _update_type_btn_label(self):
-        total   = self._type_list.count()
-        checked = sum(
-            1 for i in range(total)
-            if self._type_list.item(i).checkState() == QtCore.Qt.CheckState.Checked
-        )
-        if checked == total:
-            self.type_filter_btn.setText("Type: All")
-        elif checked == 0:
-            self.type_filter_btn.setText("Type: None")
-        else:
-            self.type_filter_btn.setText(f"Type: {checked}/{total}")
+        types = [self._type_list.item(i).text() for i in range(self._type_list.count())]
+        checked = sum(1 for t in types if t not in self._unchecked_types)
+        label = "All" if checked == len(types) else "None" if not checked else f"{checked}/{len(types)}"
+        self.type_filter_btn.setText(f"Type: {label}")
 
-    def _type_filter_select_all(self):
+    def _set_all_types(self, checked):
+        state = QtCore.Qt.CheckState.Checked if checked else QtCore.Qt.CheckState.Unchecked
         self._type_list.blockSignals(True)
         for i in range(self._type_list.count()):
-            self._type_list.item(i).setCheckState(QtCore.Qt.CheckState.Checked)
+            self._type_list.item(i).setCheckState(state)
         self._type_list.blockSignals(False)
         self._on_type_filter_changed()
 
-    def _type_filter_select_none(self):
-        self._type_list.blockSignals(True)
-        for i in range(self._type_list.count()):
-            self._type_list.item(i).setCheckState(QtCore.Qt.CheckState.Unchecked)
-        self._type_list.blockSignals(False)
-        self._on_type_filter_changed()
-
-    def _on_double_click(self, index):
-        row = index.row()
-        if row >= len(self._filtered):
-            return
-        e = self._filtered[row]
-        try:
-            hou.clearAllSelected()
-            e["node"].setSelected(True)
-            desk = hou.ui.curDesktop()
-            pane = desk.paneTabOfType(hou.paneTabType.NetworkEditor)
-            if pane:
-                pane.cd(e["node"].parent().path())
-                pane.homeToSelection()
-        except hou.ObjectWasDeleted:
-            self.status_label.setText(f"Could not select node: it was deleted.")
+    # -- Edits --------------------------------------------------------------
+    def _apply_changes(self, changes, undo_label, verb, skipped=()):
+        count, failures = apply_path_changes(changes, undo_label)
+        failures = list(skipped) + failures
+        if count or any(reason == "Node was deleted" for _, reason in failures):
             self.refresh()
-        except Exception as ex:
-            self.status_label.setText(f"Could not select node: {ex}")
+        text = f"{verb} {_plural(count)}." if count else "No paths changed."
+        self._show_result(text, failures)
 
-    def _browse_single(self, row, *args):
-        if row >= len(self._filtered):
-            return
-        e = self._filtered[row]
-        current = e["expanded"] or ""
-        start_dir = os.path.dirname(current) if current else ""
-
-        new_path = hou.ui.selectFile(
-            start_directory=start_dir,
-            title=f"Relink — {e['node_path']} [{e['parm_name']}]",
-            collapse_sequences=False,
+    def _choose_file(self, e):
+        picked = hou.ui.selectFile(
+            start_directory=os.path.dirname(e["expanded"]),
+            title=f"Relink {e['node_path']} [{e['parm_name']}]",
+            # Lets the chooser return name.$F4.ext for a frame sequence.
+            collapse_sequences=bool(PATH_TOKEN_RE.search(e["expanded"])),
             file_type=hou.fileType.Any,
             chooser_mode=hou.fileChooserMode.Read,
         )
-        if not new_path:
+        return retokenize(e["expanded"], picked) if picked else ""
+
+    def _browse_single(self, row):
+        e = self.entry_at(row)
+        if e is None:
             return
-
-        with hou.undos.group("AX Reference Manager: Relink"):
-            e["parm"].set(new_path)
-
-        self.status_label.setText(f"Relinked {e['node_path']} → {new_path}")
-        self.refresh()
+        new_path = self._choose_file(e)
+        if new_path:
+            self._apply_changes([(e, new_path)], "Relink", "Relinked")
 
     def _relink_selected(self):
-        rows = sorted({idx.row() for idx in self.table.selectedIndexes()})
-        if not rows:
-            QtWidgets.QMessageBox.information(self, "Nothing selected",
-                "Select one or more rows first.")
+        entries = self._selected_entries()
+        if len(entries) > 1:
+            self._repath_folder()
+        elif entries and blocked_reason(entries[0]):
+            self._apply_changes([(entries[0], "")], "Relink", "Relinked")  # reports why
+        elif entries:
+            self._browse_single(self._filtered.index(entries[0]))
+
+    def _repath_folder(self):
+        entries, skipped = self._split_targets()
+        if not entries:
             return
-        entries = [self._filtered[r] for r in rows if r < len(self._filtered)]
-        count = 0
-        with hou.undos.group("AX Reference Manager: Relink Selected"):
-            for e in entries:
-                current = e["expanded"] or ""
-                start_dir = os.path.dirname(current) if current else ""
-                new_path = hou.ui.selectFile(
-                    start_directory=start_dir,
-                    title=f"Relink  {e['node_path']}  [{e['parm_name']}]",
-                    collapse_sequences=False,
-                    file_type=hou.fileType.Any,
-                    chooser_mode=hou.fileChooserMode.Read,
-                )
-                if not new_path:
-                    continue
-                e["parm"].set(new_path)
-                count += 1
-        if count:
-            self.status_label.setText(f"  Relinked {count} path(s).")
-            self.refresh()
+        dlg = RepathDialog(entries, self)
+        if dlg.exec() == QtWidgets.QDialog.DialogCode.Accepted:
+            self._apply_changes(dlg.changes(), "Repath Folder", "Repathed", skipped)
 
     def _search_in_directory(self):
-        rows = sorted({idx.row() for idx in self.table.selectedIndexes()})
-        if rows:
-            entries = [self._filtered[r] for r in rows if r < len(self._filtered)]
-            scope_label = f"{len(entries)} selected row(s)"
-        else:
-            entries = [e for e in self._filtered if not e["exists"]]
-            if not entries:
-                QtWidgets.QMessageBox.information(self, "Nothing to search",
-                    "Select rows or have missing files visible.")
-                return
-            scope_label = f"{len(entries)} missing file(s)"
-
-        search_dir = hou.ui.selectFile(
-            title=f"Search directory for {scope_label}",
+        entries, skipped = self._split_targets()
+        if not entries:
+            return
+        picked = hou.ui.selectFile(
+            title=f"Folder to search for {_plural(len(entries), 'file')}",
             collapse_sequences=False,
             file_type=hou.fileType.Directory,
             chooser_mode=hou.fileChooserMode.Read,
         )
-        if not search_dir:
+        if not picked:
             return
-        search_dir = search_dir.rstrip("/\\")
-
-        self.status_label.setText(f"  Searching {search_dir} …")
-        QtWidgets.QApplication.processEvents()
-
-        search_dir = os.path.normpath(search_dir)
-
-        if not os.path.isdir(search_dir):
-            QtWidgets.QMessageBox.warning(self, "Directory not found",
-                f"Cannot access:\n{search_dir}")
+        folder = hou.text.expandString(picked)
+        if not os.path.isdir(folder):
+            self._show_result(f"Folder not found: {folder}")
             return
 
-        file_index       = {}
-        file_index_fuzzy = {}
+        progress = QtWidgets.QProgressDialog("Searching…", "Cancel", 0, 0, self)
+        progress.setWindowTitle("Search Directory")
+        progress.setWindowModality(QtCore.Qt.WindowModality.WindowModal)
+        progress.setMinimumDuration(0)
+        progress.show()
 
-        def _fuzzy_key(name):
-            root, ext = os.path.splitext(name.lower())
-            root = re.sub(r'[-_ ]+', '_', root)
-            return root + ext
+        def _tick(count):
+            progress.setLabelText(f"Searching… {_plural(count, 'folder')} checked")
+            QtWidgets.QApplication.processEvents()
+            return not progress.wasCanceled()
 
-        for dirpath, _, filenames in os.walk(search_dir):
-            for fname in filenames:
-                full = os.path.normpath(os.path.join(dirpath, fname))
-                file_index.setdefault(fname.lower(), []).append(full)
-                file_index_fuzzy.setdefault(_fuzzy_key(fname), []).append(full)
+        results = search_directory(folder, entries, _tick)
+        progress.close()
+        progress.deleteLater()
 
-        found    = []
-        no_match = []
-
-        for e in entries:
-            raw_resolved = e["resolved"] or ""
-            raw_expanded = e["expanded"] or ""
-
-            for raw in [raw_expanded, raw_resolved]:
-                norm  = os.path.normpath(raw) if raw else ""
-                fname = os.path.basename(norm)
-                if not fname:
-                    continue
-                candidates = file_index.get(fname.lower(), [])
-                if candidates:
-                    break
-                candidates = file_index_fuzzy.get(_fuzzy_key(fname), [])
-                if candidates:
-                    break
-            else:
-                fname      = os.path.basename(os.path.normpath(raw_expanded or raw_resolved))
-                candidates = []
-
-            if len(candidates) == 1:
-                found.append((e, candidates[0]))
-            elif len(candidates) > 1:
-                chosen, ok = QtWidgets.QInputDialog.getItem(
-                    self,
-                    f"Multiple matches — {fname}",
-                    f"Choose the correct file for:\n{e['node_path']}  [{e['parm_name']}]",
-                    candidates, 0, False
-                )
-                if ok and chosen:
-                    found.append((e, chosen))
-                else:
-                    no_match.append(e)
-            else:
-                no_match.append(e)
-
-        if not found:
-            searched = ", ".join(
-                os.path.basename(os.path.normpath(e["expanded"] or e["resolved"]))
-                for e in entries[:5]
-            ) + ("…" if len(entries) > 5 else "")
-            self.status_label.setText("  Search complete — no matches found.")
-            QtWidgets.QMessageBox.information(self, "No Matches",
-                f"None of the {len(entries)} filename(s) were found under:\n{search_dir}\n\n"
-                f"Looked for: {searched}")
-            return
-
-        dlg = SearchResultsDialog(found, no_match, search_dir, self)
-        if dlg.exec() != QtWidgets.QDialog.DialogCode.Accepted:
-            self.status_label.setText("  Search cancelled.")
-            return
-
-        count = 0
-        with hou.undos.group("AX Reference Manager: Search in Directory"):
-            for e, new_path in found:
-                try:
-                    e["parm"].set(new_path)
-                    count += 1
-                except Exception:
-                    pass
-
-        self.status_label.setText(f"  Relinked {count} of {len(entries)} path(s).")
-        self.refresh()
-
-    def _wildcard_to_regex(self, pattern, case_sensitive):
-        import fnmatch
-        rx = fnmatch.translate(pattern)
-        rx = rx.rstrip("\\Z").rstrip(r"\Z")
-        if rx.startswith("(?s:") and rx.endswith(")"):
-            rx = rx[4:-1]
-        flags = 0 if case_sensitive else re.IGNORECASE
-        return re.compile(rx, flags)
-
-    def _on_find_changed(self):
-        text = self.find_edit.text()
-        case_sensitive = self.match_case_cb.isChecked()
-        
-        accent_color = self.palette().color(QtGui.QPalette.ColorRole.Highlight).name()
-        
-        if not text:
-            self._find_pattern = None
-            self._match_label.setText("")
+        if results is None:
+            self._show_result("Search cancelled.")
+        elif not any(candidates for _, candidates in results):
+            self._show_result(f"No matching files in {folder}.")
         else:
-            try:
-                self._find_pattern = self._wildcard_to_regex(text, case_sensitive)
-            except re.error:
-                self._find_pattern = None
-                self._match_label.setStyleSheet(f"color:{MISS_RED}; font-size:11px;")
-                self._match_label.setText("bad pattern")
-                self.table.viewport().update()
-                return
+            dlg = SearchResultsDialog(results, folder, self)
+            if dlg.exec() == QtWidgets.QDialog.DialogCode.Accepted:
+                self._apply_changes(dlg.changes(), "Search Directory", "Relinked", skipped)
 
-            count = sum(1 for e in self._filtered if self._find_pattern.search(e["raw"]))
-            if count:
-                self._match_label.setStyleSheet(f"color:{accent_color}; font-size:11px;")
-                self._match_label.setText(f"{count} match{'es' if count != 1 else ''}")
-            else:
-                self._match_label.setStyleSheet(f"color:{MISS_RED}; font-size:11px;")
-                self._match_label.setText("no matches")
-
-        self.table.viewport().update()
-
-    def _on_replace_changed(self):
-        txt = self.replace_edit.text()
-        self._replace_str = txt if self.find_edit.text() else None
-        self.table.viewport().update()
-
-    def _do_replace(self, entries):
-        find_text    = self.find_edit.text()
-        replace_text = self.replace_edit.text()
-
-        if not find_text:
-            QtWidgets.QMessageBox.warning(self, "Empty Find", "Enter a search string first.")
-            return 0
-
-        case_sensitive = self.match_case_cb.isChecked()
-        try:
-            pattern = self._wildcard_to_regex(find_text, case_sensitive)
-        except re.error as err:
-            QtWidgets.QMessageBox.warning(self, "Bad Pattern", f"Invalid pattern:\n{err}")
-            return 0
-
-        count = 0
-        with hou.undos.group("AX Reference Manager: Find & Replace"):
-            for e in entries:
-                old_val = e["raw"]
-                new_val = pattern.sub(replace_text, old_val)
-                if new_val != old_val:
-                    try:
-                        e["parm"].set(new_val)
-                        count += 1
-                    except Exception:
-                        pass
-
-        if not count:
-            self.status_label.setText("  No matches — nothing changed.")
-            return 0
-
-        self.refresh()
-        return count
-
-    def _replace_selected(self):
-        rows = list({idx.row() for idx in self.table.selectedIndexes()})
-        if not rows:
-            QtWidgets.QMessageBox.information(self, "Nothing selected",
-                "Select one or more rows first.")
-            return
-        entries = [self._filtered[r] for r in rows if r < len(self._filtered)]
-        n = self._do_replace(entries)
-        if n:
-            self.status_label.setText(f"  Replaced {n} path(s).")
-
-    def _replace_all(self):
-        n = self._do_replace(self._filtered)
-        if n:
-            self.status_label.setText(f"  Replaced {n} path(s).")
-
-    def _houdini_variables(self):
-        known = {}
-        for name in ("HIP", "JOB", "HFS", "HOME", "TEMP", "HSITE", "HIP_NAME"):
-            expanded = hou.expandString(f"${name}").replace("\\", "/").rstrip("/")
-            if expanded and expanded != f"${name}":
-                known[name] = expanded
-
-        try:
-            output, _ = hou.hscript("set")
-            for line in output.splitlines():
-                line = line.strip()
-                if not line or "=" not in line:
-                    continue
-                name, _, val = line.partition("=")
-                name = name.strip().lstrip("set").strip()
-                val  = val.strip().strip("'\"")
-                if not name or not val:
-                    continue
-                expanded = hou.expandString(val).replace("\\", "/").rstrip("/")
-                if not expanded or expanded == val:
-                    expanded = hou.expandString(f"${name}").replace("\\", "/").rstrip("/")
-                if not expanded or expanded == f"${name}":
-                    continue
-                if "/" not in expanded and not os.path.isdir(expanded):
-                    continue
-                known[name] = expanded
-        except Exception:
-            pass
-        return sorted(known.items(), key=lambda kv: -len(kv[1]))
-
-    def _selected_or_all(self):
-        rows = sorted({idx.row() for idx in self.table.selectedIndexes()})
-        if rows:
-            return [self._filtered[r] for r in rows if r < len(self._filtered)]
-        return list(self._filtered)
+    def _bulk_targets(self, action):
+        """Selected rows, or every listed row once the user confirms."""
+        entries = self._selected_entries()
+        if entries:
+            return entries
+        # Without a selection, rows that can't be edited are left out quietly.
+        entries = [e for e in self._filtered if not blocked_reason(e)]
+        return entries if entries and self._confirm_all(action, entries) else None
 
     def _make_absolute(self):
-        entries = self._selected_or_all()
-        variables = self._houdini_variables()
-        count = 0
-        with hou.undos.group("AX Reference Manager: Make Absolute"):
-            for e in entries:
-                raw = e["raw"]
-                if "$" not in raw:
-                    continue
-                result = raw
-                for name, val in variables:
-                    result = result.replace(f"${name}", val)
-                result = hou.expandString(result).replace("\\", "/")
-                if result != raw:
-                    try:
-                        e["parm"].set(result)
-                        count += 1
-                    except Exception:
-                        pass
-        self.status_label.setText(f"  Made absolute: {count} path(s).")
-        if count:
-            self.refresh()
+        entries = self._bulk_targets("Make Absolute")
+        if entries:
+            self._apply_changes([(e, e["expanded"]) for e in entries if "$" in e["raw"]],
+                                "Make Absolute", "Made absolute:")
 
     def _make_relative(self):
-        entries   = self._selected_or_all()
-        variables = self._houdini_variables() 
-        count = 0
-        with hou.undos.group("AX Reference Manager: Make Relative"):
-            for e in entries:
-                raw      = e["raw"]
-                absolute = e["expanded"].replace("\\", "/").rstrip("/")
-                if not absolute:
-                    continue
-                for name, val in variables:
-                    if absolute.lower().startswith(val.lower()):
-                        rest = absolute[len(val):]
-                        if rest and not rest.startswith("/"):
-                            continue 
-                        remainder = rest if rest.startswith("/") else ("/" + rest if rest else "")
-                        new_val = f"${name}{remainder}"
-                        if new_val != raw:
-                            try:
-                                e["parm"].set(new_val)
-                                count += 1
-                            except Exception:
-                                pass
-                        break
-        self.status_label.setText(f"  Made relative: {count} path(s).")
-        if count:
-            self.refresh()
+        entries = self._bulk_targets("Make Relative")
+        if not entries:
+            return
+        variables = houdini_variables()
+        changes = []
+        for e in entries:
+            # A path that already starts with a variable stays as it is.
+            new_path = None if e["raw"].startswith("$") else make_relative(e["expanded"], variables)
+            if new_path:
+                changes.append((e, new_path))
+        self._apply_changes(changes, "Make Relative", "Made relative:")
 
-    def _reveal_in_explorer(self, row, *args):
-        if row >= len(self._filtered):
+    # -- Find / Replace -----------------------------------------------------
+    def _on_find_panel_toggled(self, opened):
+        self.fr_toggle.setArrowType(QtCore.Qt.ArrowType.DownArrow if opened
+                                    else QtCore.Qt.ArrowType.RightArrow)
+        self._fr_bar.setVisible(opened)
+        # Replace edits the stored text, so show that text while it is open.
+        if opened:
+            self.abs_view_cb.setChecked(False)
+            self.find_edit.setFocus()
+        self.abs_view_cb.setEnabled(not opened)
+        self._on_find_changed()
+
+    def _on_find_changed(self):
+        text = self.find_edit.text() if self.fr_toggle.isChecked() else ""
+        self._find_pattern = wildcard_to_regex(text, self.match_case_cb.isChecked()) if text else None
+        self._replace_str = self.replace_edit.text()
+        self._update_match_label()
+        self.table.viewport().update()
+
+    def _update_match_label(self):
+        if self._find_pattern is None:
+            self._match_label.setText("")
             return
-        e = self._filtered[row]
-        path = e["expanded"]
-        folder = os.path.dirname(path) if path else ""
-        if not folder or not os.path.exists(folder):
-            self.status_label.setText(f"Directory not found: {folder}")
+        count = sum(1 for e in self._filtered if self._find_pattern.search(e["raw"]))
+        self._match_label.setStyleSheet("" if count else f"color:{MISS_RED};")
+        self._match_label.setText(f"{_plural(count, 'row')} found" if count else "No matches")
+
+    def _do_replace(self, entries):
+        changes = [(e, replace_literal(self._find_pattern, self._replace_str, e["raw"]))
+                   for e in entries if self._find_pattern.search(e["raw"])]
+        self._apply_changes(changes, "Find & Replace", "Replaced text in")
+
+    def _replace_selected(self):
+        if self._find_pattern is None:
+            self._show_result("Enter the text to find first.")
+        else:
+            self._do_replace(self._selected_entries())
+
+    def _replace_all(self):
+        if self._find_pattern is None:
+            self._show_result("Enter the text to find first.")
             return
-        QtGui.QDesktopServices.openUrl(
-            QtCore.QUrl.fromLocalFile(folder)
-        )
+        entries = [e for e in self._filtered if self._find_pattern.search(e["raw"])]
+        if not entries:
+            self._show_result("No matches.")
+        elif self._confirm_all("Replace All", entries):
+            self._do_replace(entries)
+
+    # -- Row actions --------------------------------------------------------
+    def _copy_paths(self):
+        entries = self._selected_entries()
+        if entries:
+            QtWidgets.QApplication.clipboard().setText("\n".join(e["expanded"] for e in entries))
+            self._show_result(f"Copied {_plural(len(entries))}.")
+
+    def _reveal_in_explorer(self, row):
+        e = self.entry_at(row)
+        if e is None or e["is_node_ref"]:
+            return
+        folder = os.path.dirname(e["expanded"])
+        if folder and os.path.isdir(folder):
+            QtGui.QDesktopServices.openUrl(QtCore.QUrl.fromLocalFile(folder))
+        else:
+            self._show_result(f"Folder not found: {folder or e['expanded']}")
 
     def _context_menu(self, pos):
-        rows = list({idx.row() for idx in self.table.selectedIndexes()})
-        if not rows:
+        entries = self._selected_entries()
+        if not entries:
             return
-
         menu = QtWidgets.QMenu(self)
-
-        act_copy_path = menu.addAction("Copy Path")
-        act_select_node = menu.addAction("Select Node in Houdini")
+        menu.addAction("Copy Path", self._copy_paths)
+        menu.addAction("Select Node in Houdini", self._select_nodes)
+        menu.addAction("Open Containing Folder",
+                       lambda: self._reveal_in_explorer(self._filtered.index(entries[0])))
         menu.addSeparator()
-        act_relink = menu.addAction("Relink Selected …")
-        act_search_dir = menu.addAction("Search in Directory …")
-        act_make_abs = menu.addAction("Make Absolute")
-        act_make_rel = menu.addAction("Make Relative")
-        act_reveal = menu.addAction("Reveal in File Explorer")
+        menu.addAction("Relink…", self._relink_selected)
+        menu.addAction("Repath Folder…", self._repath_folder)
+        menu.addAction("Search Directory…", self._search_in_directory)
+        menu.addSeparator()
+        menu.addAction("Make Absolute", self._make_absolute)
+        menu.addAction("Make Relative", self._make_relative)
+        menu.exec(self.table.viewport().mapToGlobal(pos))
 
-        action = menu.exec(self.table.viewport().mapToGlobal(pos))
-
-        if action == act_copy_path and rows:
-            paths = "\n".join(self._filtered[r]["resolved"]
-                              for r in rows if r < len(self._filtered))
-            QtWidgets.QApplication.clipboard().setText(paths)
-        elif action == act_select_node and rows:
-            hou.clearAllSelected()
-            for r in rows:
-                if r < len(self._filtered):
-                    try:
-                        self._filtered[r]["node"].setSelected(True)
-                    except hou.ObjectWasDeleted:
-                        pass
-        elif action == act_relink:
-            self._relink_selected()
-        elif action == act_search_dir:
-            self._search_in_directory()
-        elif action == act_make_abs:
-            self._make_absolute()
-        elif action == act_make_rel:
-            self._make_relative()
-        elif action == act_reveal and rows:
-            self._reveal_in_explorer(rows[0])
 
 # ---------------------------------------------------------------------------
-# Search Results Dialog
+# Dialogs
 # ---------------------------------------------------------------------------
+def _dialog_table(headers, rows):
+    table = QtWidgets.QTableWidget(rows, len(headers))
+    table.setHorizontalHeaderLabels(headers)
+    table.verticalHeader().setVisible(False)
+    table.setEditTriggers(QtWidgets.QAbstractItemView.EditTrigger.NoEditTriggers)
+    table.setSelectionBehavior(QtWidgets.QAbstractItemView.SelectionBehavior.SelectRows)
+    table.setAlternatingRowColors(True)
+    table.setShowGrid(False)
+    table.setWordWrap(False)
+    table.setTextElideMode(QtCore.Qt.TextElideMode.ElideMiddle)
+    return table
+
+
+def _dialog_buttons(dialog):
+    row = QtWidgets.QHBoxLayout()
+    row.addStretch()
+    cancel = QtWidgets.QPushButton("Cancel")
+    cancel.clicked.connect(dialog.reject)
+    apply_btn = QtWidgets.QPushButton("Apply")
+    apply_btn.setDefault(True)
+    apply_btn.clicked.connect(dialog.accept)
+    row.addWidget(cancel)
+    row.addWidget(apply_btn)
+    return row, apply_btn
+
+
+class RepathDialog(QtWidgets.QDialog):
+    """Swap one folder for another in many paths, with a live preview."""
+
+    def __init__(self, entries, parent=None):
+        super().__init__(parent)
+        self.setWindowTitle("Repath Folder")
+        self.resize(820, 420)
+        self._entries = entries
+        self._rows = []  # (entry, new path or None, exists)
+
+        lay = QtWidgets.QVBoxLayout(self)
+        form = QtWidgets.QGridLayout()
+        self.old_edit = QtWidgets.QLineEdit(common_folder([e["expanded"] for e in entries]))
+        self.new_edit = QtWidgets.QLineEdit()
+        self.new_edit.setPlaceholderText("Pick or type a folder. $HIP and $JOB work here.")
+        browse = QtWidgets.QPushButton("Browse")
+        browse.setAutoDefault(False)
+        browse.clicked.connect(self._browse)
+        form.addWidget(QtWidgets.QLabel("Old folder"), 0, 0)
+        form.addWidget(self.old_edit, 0, 1, 1, 2)
+        form.addWidget(QtWidgets.QLabel("New folder"), 1, 0)
+        form.addWidget(self.new_edit, 1, 1)
+        form.addWidget(browse, 1, 2)
+        lay.addLayout(form)
+
+        self.only_existing_cb = QtWidgets.QCheckBox("Only apply where the file exists")
+        self.only_existing_cb.setChecked(True)
+        lay.addWidget(self.only_existing_cb)
+
+        self.table = _dialog_table(["", "Current path", "New path"], len(entries))
+        header = self.table.horizontalHeader()
+        header.setMinimumSectionSize(24)
+        header.setSectionResizeMode(0, QtWidgets.QHeaderView.ResizeMode.Fixed)
+        header.setSectionResizeMode(1, QtWidgets.QHeaderView.ResizeMode.Stretch)
+        header.setSectionResizeMode(2, QtWidgets.QHeaderView.ResizeMode.Stretch)
+        self.table.setColumnWidth(0, 26)
+        lay.addWidget(self.table, 1)
+        buttons, self.apply_btn = _dialog_buttons(self)
+        lay.addLayout(buttons)
+
+        # The preview checks the disk, so wait for a pause in typing.
+        self._timer = QtCore.QTimer(self)
+        self._timer.setSingleShot(True)
+        self._timer.setInterval(200)
+        self._timer.timeout.connect(self._update_preview)
+        for edit in (self.old_edit, self.new_edit):
+            edit.textChanged.connect(self._on_edited)
+        self.only_existing_cb.toggled.connect(lambda *_: self._update_apply())
+        self._update_preview()
+        self.new_edit.setFocus()
+
+    def _browse(self):
+        picked = hou.ui.selectFile(
+            title="New folder", collapse_sequences=False,
+            file_type=hou.fileType.Directory, chooser_mode=hou.fileChooserMode.Read)
+        if picked:
+            self.new_edit.setText(picked.rstrip("/"))
+
+    def _on_edited(self, *_):
+        self.apply_btn.setEnabled(False)  # until the preview catches up
+        self._timer.start()
+
+    def _update_preview(self):
+        old = expand_keep_tokens(self.old_edit.text().strip())
+        new = self.new_edit.text().strip()
+        self._rows = []
+        for row, e in enumerate(self._entries):
+            path = repath(e["expanded"], old, new)
+            exists = path is not None and path_exists(expand_keep_tokens(path))
+            self._rows.append((e, path, exists))
+
+            status = QtWidgets.QTableWidgetItem("" if path is None else "●" if exists else "✕")
+            status.setForeground(QtGui.QColor(OK_GREEN if exists else MISS_RED))
+            status.setTextAlignment(QtCore.Qt.AlignmentFlag.AlignCenter)
+            status.setToolTip("" if path is None else "File found" if exists else "File not found")
+            current = QtWidgets.QTableWidgetItem(e["expanded"])
+            current.setToolTip(f"{e['key']}\n{e['expanded']}")
+            if path is None:
+                path_text = "Not in the old folder" if new else ""
+            else:
+                path_text = path
+            target = QtWidgets.QTableWidgetItem(path_text)
+            target.setToolTip(path_text)
+            for col, item in enumerate((status, current, target)):
+                self.table.setItem(row, col, item)
+        self._update_apply()
+
+    def _update_apply(self):
+        count = len(self.changes())
+        self.apply_btn.setText(f"Apply to {_plural(count)}")
+        self.apply_btn.setEnabled(count > 0)
+
+    def changes(self):
+        only_existing = self.only_existing_cb.isChecked()
+        return [(e, path) for e, path, exists in self._rows
+                if path is not None and (exists or not only_existing)]
+
+
 class SearchResultsDialog(QtWidgets.QDialog):
-    def __init__(self, found, not_found, search_dir, parent=None):
+    """Review search matches; choose between duplicates and untick rows to skip."""
+
+    def __init__(self, results, search_dir, parent=None):
         super().__init__(parent)
         self.setWindowTitle("Search Results")
-        self.resize(780, 460)
-        self._build_ui(found, not_found, search_dir)
+        self.resize(860, 460)
+        # Matches first, so files that weren't found don't hide them.
+        self._results = sorted(results, key=lambda r: not r[1])
+        self._combos = {}
 
-    def _build_ui(self, found, not_found, search_dir):
         lay = QtWidgets.QVBoxLayout(self)
-        lay.setContentsMargins(12, 12, 12, 12)
-        lay.setSpacing(8)
-        
-        accent_color = self.palette().color(QtGui.QPalette.ColorRole.Highlight).name()
-        text_dim_color = self.palette().color(QtGui.QPalette.ColorRole.PlaceholderText).name()
-
-        summary = QtWidgets.QLabel(
-            f"Found <b style='color:{OK_GREEN}'>{len(found)}</b> match(es)  ·  "
-            f"<b style='color:{MISS_RED}'>{len(not_found)}</b> not found  ·  "
-            f"in <span style='color:{text_dim_color}'>{search_dir}</span>"
-        )
-        summary.setTextFormat(QtCore.Qt.TextFormat.RichText)
+        found = sum(1 for _, candidates in results if candidates)
+        several = sum(1 for _, candidates in results if len(candidates) > 1)
+        text = f"Found {found} of {_plural(len(results), 'file')} in {search_dir}."
+        if several:
+            text += f" {several} with more than one match: check the New path menus."
+        summary = QtWidgets.QLabel(text)
+        summary.setWordWrap(True)
         lay.addWidget(summary)
 
-        table = QtWidgets.QTableWidget(len(found) + len(not_found), 3)
-        table.setHorizontalHeaderLabels(["Node", "Original path", "New path"])
-        hh = table.horizontalHeader()
-        hh.setSectionResizeMode(0, QtWidgets.QHeaderView.ResizeMode.ResizeToContents)
-        hh.setSectionResizeMode(1, QtWidgets.QHeaderView.ResizeMode.Stretch)
-        hh.setSectionResizeMode(2, QtWidgets.QHeaderView.ResizeMode.Stretch)
-        table.verticalHeader().setVisible(False)
-        table.setEditTriggers(QtWidgets.QAbstractItemView.EditTrigger.NoEditTriggers)
-        table.setSelectionBehavior(QtWidgets.QAbstractItemView.SelectionBehavior.SelectRows)
-        table.setAlternatingRowColors(True)
-        table.setShowGrid(False)
+        self.table = _dialog_table(["Node", "Current path", "New path"], len(results))
+        header = self.table.horizontalHeader()
+        header.setSectionResizeMode(0, QtWidgets.QHeaderView.ResizeMode.Interactive)
+        header.setSectionResizeMode(1, QtWidgets.QHeaderView.ResizeMode.Stretch)
+        header.setSectionResizeMode(2, QtWidgets.QHeaderView.ResizeMode.Stretch)
+        self.table.setColumnWidth(0, 200)
 
-        for row, (e, new_path) in enumerate(found):
-            n = QtWidgets.QTableWidgetItem(e["node_path"])
-            n.setForeground(QtGui.QColor(accent_color))
-            table.setItem(row, 0, n)
-            
-            o = QtWidgets.QTableWidgetItem(e["resolved"])
-            table.setItem(row, 1, o)
-            
-            p = QtWidgets.QTableWidgetItem(new_path)
-            p.setForeground(QtGui.QColor(OK_GREEN))
-            table.setItem(row, 2, p)
-            table.setRowHeight(row, 24)
+        for row, (e, candidates) in enumerate(self._results):
+            node = QtWidgets.QTableWidgetItem(e["node_path"])
+            node.setToolTip(e["key"])
+            if candidates:
+                node.setFlags(node.flags() | QtCore.Qt.ItemFlag.ItemIsUserCheckable)
+                node.setCheckState(QtCore.Qt.CheckState.Checked)
+            self.table.setItem(row, 0, node)
+            current = QtWidgets.QTableWidgetItem(e["expanded"])
+            current.setToolTip(e["expanded"])
+            self.table.setItem(row, 1, current)
+            if len(candidates) > 1:
+                combo = QtWidgets.QComboBox()
+                for path in candidates:
+                    # The shared start of the paths would push the difference out of view.
+                    combo.addItem(os.path.relpath(path, search_dir).replace("\\", "/"), path)
+                    combo.setItemData(combo.count() - 1, path, QtCore.Qt.ItemDataRole.ToolTipRole)
+                combo.setSizeAdjustPolicy(
+                    QtWidgets.QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
+                self._combos[row] = combo
+                self.table.setCellWidget(row, 2, combo)
+            else:
+                new = QtWidgets.QTableWidgetItem(candidates[0] if candidates else "Not found")
+                new.setForeground(QtGui.QColor(OK_GREEN if candidates else MISS_RED))
+                new.setToolTip(new.text())
+                self.table.setItem(row, 2, new)
+        lay.addWidget(self.table, 1)
 
-        offset = len(found)
-        for row, e in enumerate(not_found):
-            n = QtWidgets.QTableWidgetItem(e["node_path"])
-            table.setItem(offset + row, 0, n)
-            
-            o = QtWidgets.QTableWidgetItem(e["resolved"])
-            o.setForeground(QtGui.QColor(MISS_RED))
-            table.setItem(offset + row, 1, o)
-            
-            nf = QtWidgets.QTableWidgetItem("— not found —")
-            nf.setForeground(QtGui.QColor(MISS_RED))
-            table.setItem(offset + row, 2, nf)
-            table.setRowHeight(offset + row, 24)
+        buttons, self.apply_btn = _dialog_buttons(self)
+        lay.addLayout(buttons)
+        self.table.itemChanged.connect(lambda *_: self._update_apply())
+        self._update_apply()
 
-        lay.addWidget(table, 1)
+    def _update_apply(self):
+        count = len(self.changes())
+        self.apply_btn.setText(f"Apply to {_plural(count)}")
+        self.apply_btn.setEnabled(count > 0)
 
-        btn_row = QtWidgets.QHBoxLayout()
-        btn_row.addStretch()
-        btn_cancel = QtWidgets.QPushButton("Cancel")
-        btn_cancel.clicked.connect(self.reject)
-        btn_row.addWidget(btn_cancel)
-        
-        btn_apply = QtWidgets.QPushButton(f"Apply {len(found)} relink(s)")
-        btn_apply.clicked.connect(self.accept)
-        btn_row.addWidget(btn_apply)
-        lay.addLayout(btn_row)
+    def changes(self):
+        result = []
+        for row, (e, candidates) in enumerate(self._results):
+            if candidates and self.table.item(row, 0).checkState() == QtCore.Qt.CheckState.Checked:
+                combo = self._combos.get(row)
+                result.append((e, combo.currentData() if combo else candidates[0]))
+        return result
+
 
 # ---------------------------------------------------------------------------
 # Entry points
 # ---------------------------------------------------------------------------
 def createInterface():
-    widget = AXReferenceManagerWindow()
-    return widget
+    return AXReferenceManagerWindow()
+
 
 def launch_ax_reference_manager():
-    win = AXReferenceManagerWindow(parent=hou.qt.mainWindow())
-    win.setWindowFlags(QtCore.Qt.WindowType.Window)
+    win = getattr(hou.session, "__ax_reference_manager_win__", None)
+    try:
+        win.refresh()
+    except (AttributeError, RuntimeError):  # never opened, or Qt deleted it
+        win = AXReferenceManagerWindow(parent=hou.qt.mainWindow())
+        win.setWindowFlags(QtCore.Qt.WindowType.Window)
+        hou.session.__ax_reference_manager_win__ = win
     win.show()
-    hou.session.__ax_reference_manager_win__ = win
+    win.raise_()
+    win.activateWindow()
+
 
 if __name__ == "__main__":
     launch_ax_reference_manager()
