@@ -20,37 +20,39 @@ DRAG_PIXELS = 4        # a press that moves less than this counts as a click
 EXTEND_KEY = "b"  # Tab and D are taken by the node menu and Display Options
 LOOP_KEY = "a"    # Houdini's own key for loop selection
 
-MODES = ("draw", "cut", "select", "contour")
-MODE_LABELS = {"draw": "Quad Draw", "cut": "Multi-Cut", "select": "Select",
-               "contour": "Contours"}
+MODES = ("draw", "cut", "contour")
+MODE_LABELS = {"draw": "Quad Draw", "cut": "Multi-Cut", "contour": "Contours"}
+KEPT_SELECTION = ("Move", "Slide Edge Loop", "Relax")  # edits that leave every id in place
 MAX_LOOPS = 20
 ACCEPT_HOTKEY = "h.pane.gview.accept"  # Enter, as in the Curve state
 
 # Lines at the bottom of the viewport, in grey. The blue line below them is State._prompt().
 HINTS = {
-    "draw": "Hold B to extend an edge (LMB) or a border loop (MMB). Ctrl-drag to draw strokes.\n"
-            "Press G for Multi-Cut, H to select or J for Contours.",
+    "draw": "Click to select, drag from empty space to box select. Hold B to extend, A to select "
+            "loops.\n"
+            "Ctrl-drag to draw strokes. Press G for Multi-Cut or J for Contours.",
     "cut": "Hold Shift to snap along an edge, or Ctrl to insert edge loops.\n"
            "Press Backspace to remove the last cut point or Esc to discard the cut.",
-    "select": "Hold A to select full (MMB) or partial (LMB) loops.\n"
-              "Double-LMB click to select an edge or face loop or double-MMB click to ring select edges.",
-    "contour": "Drag a line across the reference to ring it, then another to bridge them.\n"
-               "Ctrl + mouse wheel sets the segments, Shift + mouse wheel rotates the last ring.",
+    "contour": "Drag a line across the reference to ring it, then another to bridge them. Click a "
+               "border to continue from it.\n"
+               "Mouse wheel sets the segments, Shift + mouse wheel rotates the last ring.",
 }
 
 HUD = {
     "title": "AX Quad Draw",
     "icon": "custom_hda_icon",
     "rows": [
-        {"id": "mode", "label": "Mode", "key": "F / G / H / J", "value": "Quad Draw"},
+        {"id": "mode", "label": "Mode", "key": "F / G / J", "value": "Quad Draw"},
         {"id": "mode_g", "type": "choicegraph", "count": len(MODES), "value": 0},
         {"type": "divider"},
         # No "current" here: Houdini reads it before the rows exist. _update_hud sets the page.
         {"id": "mode_page", "type": "group", "rows": [
             {"id": "draw", "type": "group", "rows": [
-                {"label": "Place dot, or drag to move and weld", "key": "LMB"},
+                {"label": "Place dot or select, drag to move and weld", "key": "LMB"},
+                {"label": "Box select (from empty space)", "key": "LMB drag"},
+                {"label": "Select edge or face loop (double-click)", "key": "LMB"},
                 {"label": "Slide edge loop", "key": "MMB"},
-                {"label": "Fill quad", "key": "Shift LMB"},
+                {"label": "Fill quad, or add to or remove from selection", "key": "Shift LMB"},
                 {"label": "Relax", "key": "Shift LMB drag"},
                 {"label": "Relax brush size", "key": "Shift mouse_wheel"},
                 {"label": "Insert edge loop", "key": "Ctrl LMB"},
@@ -60,9 +62,17 @@ HUD = {
                 {"id": "draw_loops", "label": "Number of loops", "key": "Ctrl mouse_wheel",
                  "value": "1"},
                 {"label": "Delete", "key": "Ctrl Shift LMB"},
-                {"label": "Collapse edge or face", "key": "Shift X"},
                 {"label": "Extend edge (hold B)", "key": "B LMB"},
                 {"label": "Extend border loop (hold B)", "key": "B MMB"},
+                {"label": "Select up to this edge or face (hold A)", "key": "A LMB"},
+                {"label": "Select full loop or row (hold A)", "key": "A MMB"},
+                {"label": "Select row of edges (double-click)", "key": "MMB"},
+                {"label": "Collapse", "key": "Shift X"},
+                {"label": "Make circle", "key": "Shift C"},
+                {"label": "Space evenly", "key": "Shift E"},
+                {"label": "Straighten", "key": "Shift S"},
+                {"label": "Delete selected", "key": "Del"},
+                {"label": "Clear selection", "key": "MMB / Esc"},
             ]},
             {"id": "cut", "type": "group", "rows": [
                 {"label": "Add cut point", "key": "LMB"},
@@ -76,28 +86,12 @@ HUD = {
                 {"label": "Remove last cut point", "key": "Backspace"},
                 {"label": "Discard cut", "key": "Esc"},
             ]},
-            {"id": "select", "type": "group", "rows": [
-                {"label": "Select", "key": "LMB"},
-                {"label": "Add to selection", "key": "Shift LMB"},
-                {"label": "Remove from selection", "key": "Ctrl LMB"},
-                {"label": "Toggle", "key": "Ctrl Shift LMB"},
-                {"label": "Select edge or face loop (double-click)", "key": "LMB"},
-                {"label": "Select row of edges (double-click)", "key": "MMB"},
-                {"label": "Select up to this edge or face (hold A)", "key": "A LMB"},
-                {"label": "Select full loop or row (hold A)", "key": "A MMB"},
-                {"label": "Box select", "key": "LMB drag"},
-                {"label": "Collapse", "key": "Shift X"},
-                {"label": "Make circle", "key": "Shift C"},
-                {"label": "Space evenly", "key": "Shift E"},
-                {"label": "Straighten", "key": "Shift S"},
-                {"label": "Delete selected", "key": "Del"},
-                {"label": "Clear selection", "key": "MMB / Esc"},
-            ]},
             {"id": "contour", "type": "group", "rows": [
                 {"label": "Add ring across the surface", "key": "LMB drag"},
-                {"label": "Number of segments", "key": "Ctrl mouse_wheel"},
+                {"label": "Continue from a border", "key": "LMB"},
+                {"label": "Number of segments", "key": "mouse_wheel"},
                 {"label": "Rotate last ring", "key": "Shift mouse_wheel"},
-                {"label": "Discard unjoined ring", "key": "Esc"},
+                {"label": "Discard unjoined ring or picked border", "key": "Esc"},
             ]},
         ]},
     ],
@@ -245,7 +239,9 @@ class State:
         self.notice = False
         self.shown_hint = self.shown_prompt = None
         self.cut.discard()
+        self.select.clear()
         self._discard_tools()
+        self.contour.reset()
         if self.node.input(1) is not None and not store.load(self.node).points:
             try:
                 store.load_from_input(self.node)
@@ -266,7 +262,7 @@ class State:
         self.overlay.show(True)
         if self.mode == "cut":
             self.cut.show()
-        elif self.mode == "select":
+        elif self.mode == "draw":
             self.select.show(None)
         self._refresh()
 
@@ -291,6 +287,7 @@ class State:
         self.cut.discard()
         self.select.clear()
         self._discard_tools()
+        self.contour.reset()
         self.overlay.show(False)
         self.scene_viewer.clearPromptMessage()
 
@@ -323,6 +320,7 @@ class State:
             self.cut.discard()
         self.select.clear()
         self._discard_tools()
+        self.contour.reset()
         self.mode = mode
         self.notice = False
         self.extend_key = self.loop_key = False
@@ -348,13 +346,13 @@ class State:
             return  # a drag is in progress
         self.notice = False
         self._sync()
-        if self.mode == "select":
-            self.select.run(action)
-        elif self.mode == "draw" and action == "collapse":
+        if self.mode != "draw":
+            self._message("%s needs Quad Draw mode (F)." % ACTIONS[action])
+        elif action == "collapse" and not self.select:
             self.select.collapse_under(self.hover_cursor)
             self._show(Hover(), None)
         else:
-            self._message("%s needs Select mode (H)." % ACTIONS[action])
+            self.select.run(action)
         self._refresh()
 
     def _message(self, text):
@@ -369,14 +367,14 @@ class State:
             if self.cut.anchors:
                 return "Press Enter or middle-click to apply the cut."
             return "Click edges or points to lay out a cut, or drag from off the mesh to slice."
-        if self.mode == "select":
-            if self.select:
-                return "Middle-click to clear selection."
-            return "Click points, edges or faces to select them, or drag a box."
         if self.mode == "contour":
+            if self.contour.picked is not None:
+                return "Drag a line across the reference to bridge to the picked border."
             if self.contour.pending is not None:
                 return "Drag a second line across the reference to bridge to this ring."
             return "Drag a line across the reference."
+        if self.select:
+            return "Middle-click to clear selection."
         if self.stroke.pending is not None:
             return "Ctrl-drag a second stroke to join to this one, or press Esc."
         return "Click to place dots, then Shift-click between them to fill a quad."
@@ -588,8 +586,12 @@ class State:
         if shift:
             if button != "L":
                 return Hover()
-            if self.picker.face(cursor.pos, cursor.direction) is not None:
-                return Hover("relax")
+            points, edges, faces = self.select.pick(cursor) if self.mode == "draw" else (
+                (), (), ())
+            if points or edges or faces:
+                return Hover("relax", points=[mesh.points[p] for p in points],
+                             lines=[self._line(e) for e in edges],
+                             faces=[self._line(mesh.faces[f])[0] for f in faces])
             quad = mesh.find_fill_quad(cursor.pos, cursor.normal, self._visible_near(cursor))
             if quad is None:
                 return Hover("relax")
@@ -647,25 +649,13 @@ class State:
         if self.action is None and (left or middle or done):
             self.notice = False
 
-        if self.mode == "select" and self.loop_key and self.select.start_ray is None:
+        if self.mode == "draw" and self.loop_key and self.select.start_ray is None:
             click = reason == hou.uiEventReason.Picked
             pressed = left or middle or click
+            if pressed:
+                self.stroke.discard()
             self.select.loop_mouse(cursor, shift, ctrl, pressed, middle)
             self.cancelled = pressed and not click  # ignore the button until it comes up
-            self._refresh()
-            return True
-        if self.mode == "select":
-            origin, direction = ui_event.ray()
-            ray = Ray(tuple(origin), qm.normalize(tuple(direction)), screen)
-            released = not left or reason in (hou.uiEventReason.Changed,
-                                              hou.uiEventReason.Picked)
-            click = reason == hou.uiEventReason.Picked
-            if middle and self.select.start_ray is None:
-                self.select.middle_click(cursor, screen, shift, ctrl)
-                self.cancelled = not click
-                self._refresh()
-                return True
-            self.select.mouse(cursor, ray, shift, ctrl, left, click, released)
             self._refresh()
             return True
 
@@ -675,11 +665,12 @@ class State:
             click = reason == hou.uiEventReason.Picked
             released = not left or reason in (hou.uiEventReason.Changed,
                                               hou.uiEventReason.Picked)
-            self.contour.mouse(ray, left, click, released)
+            self.contour.mouse(cursor, ray, left, click, released)
             self._refresh()
             return True
 
-        if self.mode == "draw" and self._stroke_event(ui_event, cursor, screen):
+        if self.mode == "draw" and (self._stroke_event(ui_event, cursor, screen)
+                                    or self._box_event(ui_event, cursor, screen)):
             self._refresh()
             return True
 
@@ -709,6 +700,7 @@ class State:
                     self._begin(cursor, screen, button, shift, ctrl)
                     if click:
                         self._finish(cursor)
+                        self.cancelled = False  # no button is left to wait for
             else:
                 hover = Hover()
                 if cursor is not None:
@@ -743,19 +735,58 @@ class State:
                       and not self.extend_key and not self._edge(cursor))
             if not starts:
                 return False
+            self.select.clear()  # the stroke draws on the selection's overlay
         released = not left or click or reason == hou.uiEventReason.Changed
         self.stroke.mouse(cursor, screen, left, click, released)
+        return True
+
+    def _box_event(self, ui_event, cursor, screen):
+        """A press on empty space: a drag selects with a box, a click places a dot or clears the
+        selection. True if the event belongs to such a press."""
+        device = ui_event.device()
+        reason = ui_event.reason()
+        click = reason == hou.uiEventReason.Picked
+        left = device.isLeftButton()
+        if self.select.start_ray is None:
+            # A single-event click over the surface is left to the gestures.
+            starts = (self.action is None and left and (cursor is None or (
+                          not click and not self.select.under(cursor)))
+                      and not device.isShiftKey() and not device.isCtrlKey()
+                      and not self.extend_key)
+            if not starts:
+                return False
+        origin, direction = ui_event.ray()
+        ray = Ray(tuple(origin), qm.normalize(tuple(direction)), screen)
+        released = not left or click or reason == hou.uiEventReason.Changed
+        if released and not self.select.moved_to(ray):
+            self.select.drop_press()
+            if cursor is not None:
+                self._begin(cursor, screen, "L", False, False)
+                self._finish(cursor)
+            elif self.select:
+                self.select.clear()
+            return True
+        if self.select.start_ray is None:
+            self.stroke.discard()
+        self.select.mouse(cursor, ray, False, False, left, False, released)
         return True
 
     def onMouseDoubleClickEvent(self, kwargs):
         """Called after onMouseEvent has handled the clicks. This event has no valid ray, so the
         cursor and modifier keys come from the last mouse event."""
-        if self.mode != "select":
+        if self.mode != "draw":
             return False
         if self.loop_key:
             return True  # both clicks were handled as clicks with A held
+        shift, ctrl = self.modifiers
+        if ctrl or self.extend_key or self.written:
+            return False
         self._sync()
-        self.select.select_loop(self.hover_cursor, *self.modifiers)
+        if self.hover_cursor is None or not self.select.under(self.hover_cursor):
+            return False
+        self._reset_gesture()  # the second press has begun a gesture of its own
+        self.stroke.discard()
+        self.select.select_loop(self.hover_cursor, shift, ctrl)
         self.cancelled = True  # the button coming up must not select a single element again
         self._refresh()
         return True
@@ -764,9 +795,9 @@ class State:
         device = kwargs["ui_event"].device()
         up = device.mouseWheel() > 0
         if self.mode == "contour":
-            if device.isCtrlKey() == device.isShiftKey():
+            if device.isCtrlKey():
                 return False
-            change = self.contour.adjust_count if device.isCtrlKey() else self.contour.rotate
+            change = self.contour.rotate if device.isShiftKey() else self.contour.adjust_count
             changed = change(1 if up else -1)
             self._refresh()
             return changed
@@ -788,7 +819,7 @@ class State:
     def _change_loops(self, step):
         """Change the number of loops to insert and refresh the preview."""
         parm = self.node.parm("loop_count")
-        if parm is None or self.mode == "select" or self.action not in (None, "insert"):
+        if parm is None or self.action not in (None, "insert"):
             return False
         with hou.undos.disabler():
             parm.set(min(max(self._loops() + step, 1), MAX_LOOPS))
@@ -805,7 +836,7 @@ class State:
         """Name of the flag for a key this mode uses while held, or None."""
         key = device.keyString().lower().split("+")[-1].split(" ")[-1]
         return {("draw", EXTEND_KEY): "extend_key",
-                ("select", LOOP_KEY): "loop_key"}.get((self.mode, key))
+                ("draw", LOOP_KEY): "loop_key"}.get((self.mode, key))
 
     def onKeyEvent(self, kwargs):
         device = kwargs["ui_event"].device()
@@ -821,7 +852,7 @@ class State:
             self.cut.show()
             self._refresh()
             return True
-        if device.keyString().lower() == "esc" and self.mode == "select" and (
+        if device.keyString().lower() == "esc" and self.mode == "draw" and (
                 self.select or self.select.start_ray):
             self.cancelled = self.select.start_ray is not None
             if self.select.start_ray:
@@ -832,7 +863,8 @@ class State:
             self._refresh()
             return True
         if device.keyString().lower() == "esc" and self.mode == "contour" and (
-                self.contour.pending or self.contour.start_ray):
+                self.contour.pending or self.contour.band or self.contour.picked
+                or self.contour.start_ray):
             self.cancelled = False
             if self.contour.start_ray:
                 self.contour.drop_press()
@@ -892,14 +924,15 @@ class State:
         hover = self._hover(cursor, button, shift, ctrl, self.extend_key)
         self._show(hover, cursor)
         if hover.action is None:
+            if button == "M" and not (ctrl or self.extend_key) and self.mode == "draw":
+                self.select.middle_click(cursor, screen, shift, ctrl)
+                self.cancelled = True  # ignore the button until it comes up
             return
         self.action, self.target, self.button = hover.action, hover.target, button
         self.start_cursor = self.last_cursor = cursor
         self.start_screen = screen
         self.moved = False
         self.base = self.mesh.copy()
-        if self.action == "place":
-            self._write(self._place(cursor))
 
     def _write(self, mesh):
         """Show a mesh mid-gesture, outside the undo stack."""
@@ -907,6 +940,7 @@ class State:
         self.revision = store.save(self.node, mesh)
         self.written = True
         self.overlay.set_mesh(mesh)
+        self.select._draw()  # the selection follows the drag
 
     def _place(self, cursor):
         mesh = self.base.copy()
@@ -916,9 +950,7 @@ class State:
     def _drag(self, cursor):
         delta = qm.sub(cursor.pos, self.start_cursor.pos)
         action = self.action
-        if action == "place":
-            self._write(self._place(cursor))
-        elif action == "move":
+        if action == "move":
             self._drag_move(cursor, delta)
         elif action == "slide":
             self._drag_slide(delta)
@@ -1094,9 +1126,14 @@ class State:
         action, target = self.action, self.target
         if action is None:
             return
+        if not self.moved and self._click_selection(cursor):
+            return
         label = None
         if action == "place":
-            label = "Place Dot"
+            if self.select:
+                self.select.clear()
+            else:
+                self.mesh, label = self._place(self.start_cursor), "Place Dot"
         elif action == "move" and self.moved:
             label = "Move"
             if self.weld_target is not None:
@@ -1142,9 +1179,32 @@ class State:
             self.revision = store.save(self.node, base)
         if label:
             self.revision = store.save(self.node, result, label)
+        selected = self.select.points, self.select.edges, self.select.faces
         self._reset_gesture()
         self._set_mesh(result)
+        if label in KEPT_SELECTION or (label is None and not written):
+            self.select.points, self.select.edges, self.select.faces = selected
+            self.select._draw()
         self._show(Hover(), None)
+
+    def _click_selection(self, cursor):
+        """Handle a press that did not move as a selection click. False if it isn't one."""
+        action, button = self.action, self.button
+        under = self.select.under(cursor)
+        if button == "M":
+            if action != "slide":
+                return False
+        elif not under or action not in ("move", "relax", "fill"):
+            return False
+        toggle = action != "move"
+        screen = self.start_screen
+        self._reset_gesture()
+        self.stroke.discard()
+        if button == "M":
+            self.select.middle_click(cursor, screen, False, False)
+        else:
+            self.select.click(cursor, toggle)
+        return True
 
     def _weld_snapped(self):
         """Weld dragged points to the points they snapped to. True if any weld worked."""
@@ -1189,7 +1249,6 @@ def create_template(state_name, label, icon):
     modes = hou.ViewerStateMenu("ax_quad_draw_modes", "Change Mode")
     add_action(modes, "mode_draw", "Quad Draw Mode", "F")
     add_action(modes, "mode_cut", "Multi-Cut Mode", "G")
-    add_action(modes, "mode_select", "Select Mode", "H")
     add_action(modes, "mode_contour", "Contours Mode", "J")
     menu.addMenu(modes)
     menu.addSeparator()

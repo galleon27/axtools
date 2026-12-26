@@ -1,7 +1,8 @@
 """Contours mode of the AX Quad Draw state.
 
 A line dragged across the reference slices it into a ring, which is bridged to the ring before
-it. A QuadMesh has no bare edges, so a ring with nothing to join waits here, unsaved.
+it, or to a border picked with a click. A QuadMesh has no bare edges, so a ring with nothing to
+join waits here, unsaved.
 """
 import hou
 import numpy as np
@@ -41,13 +42,19 @@ class ContourTool:
         self.count = 0  # segments of the pending ring or the latest band
         self.start_ray = None
         self.moved = False
+        self.picked = None  # border edge the next ring is bridged to
+        self.own = set()    # ids of the points made here, which later rings chain to
 
     def discard(self):
-        """Forget the pending ring and stop adjusting the latest band."""
-        if self.pending is not None:
+        """Forget the pending ring and picked border and stop adjusting the latest band."""
+        if self.pending is not None or self.picked is not None:
             self.state.overlay.set_selection([], [], [])
-        self.pending = self.band = None
+        self.pending = self.band = self.picked = None
         self.drop_press()
+
+    def reset(self):
+        """Forget which points were made here, when the mode is left."""
+        self.own = set()
 
     def drop_press(self):
         self.start_ray = None
@@ -132,6 +139,7 @@ class ContourTool:
             return False
         state.revision = store.save(state.node, mesh, label)
         state._set_mesh(mesh)  # discards this tool's rings
+        self.own |= set(mesh.points) - set(band.base.points)
         self.band, self.count = band, count
         return True
 
@@ -165,9 +173,33 @@ class ContourTool:
                 ids = [loop[0][0]] + [b for _, b in loop]
                 yield ids[:-1] if closed else ids
 
+    def _picked_run(self, closed):
+        """Point ids of the picked border as a closed loop or an open run, or None."""
+        state, mesh = self.state, self.state.mesh
+        corner, skip = state._loop_limits(mesh)
+        if closed:
+            corner, skip = 180.0, None
+        loop, is_closed = mesh.edge_loop(self.picked, corner, skip)
+        if is_closed != closed:
+            return None
+        ids = [loop[0][0]] + [b for _, b in loop]
+        return ids[:-1] if closed else ids
+
+    def _bridge_border(self, ring, ids):
+        count = len(ids) if ring.closed else len(ids) - 1
+        return self._commit(Band(self.state.mesh, ring, border=ids), count, "Add Contour")
+
     def _add(self, ring):
-        """Bridge a new ring to the pending one or a border, or make it the pending one."""
+        """Bridge a new ring to the picked border, the pending ring or a border made here, or
+        make it the pending one."""
         mesh = self.state.mesh
+        if self.picked is not None:
+            ids = self._picked_run(ring.closed)
+            if ids is None or len(ids) < (3 if ring.closed else 2):
+                self.state._message("This line makes %s, which can't join the picked border." % (
+                    "a closed ring" if ring.closed else "an open strip"))
+                return False
+            return self._bridge_border(ring, ids)
         other = self.pending
         if other is not None and other.closed == ring.closed and self._joins(ring, other.line):
             return self._commit(Band(mesh, ring, other=other), self.count, "Add Contour")
@@ -175,24 +207,36 @@ class ContourTool:
         near = []
         for ids in self._borders(ring.closed):
             points = [mesh.points[p] for p in ids]
-            if len(ids) > (2 if ring.closed else 1) and self._joins(ring, points):
+            if (self.own.issuperset(ids) and len(ids) > (2 if ring.closed else 1)
+                    and self._joins(ring, points)):
                 near.append((qm.length(qm.sub(qm.centroid(points), centre)), ids))
         if near:
-            ids = min(near)[1]
-            count = len(ids) if ring.closed else len(ids) - 1
-            return self._commit(Band(mesh, ring, border=ids), count, "Add Contour")
+            return self._bridge_border(ring, min(near)[1])
         self.discard()
         self.pending, self.count = ring, self._default_count(ring.closed)
         return True
 
     # ---- input -----------------------------------------------------------------------------
 
-    def mouse(self, ray, left, click, released):
+    def _pick_border(self, cursor):
+        """Pick the border edge under the cursor, or drop the pick."""
+        state = self.state
+        found = state._edge(cursor) if cursor is not None else None
+        skip = state._loop_limits(state.mesh)[1]  # edges on the mirror plane stay closed
+        if found and state.mesh.is_border_edge(found[0]) and not (skip and skip(found[0])):
+            self.discard()
+            self.picked = found[0]
+        elif self.picked is not None:
+            self.discard()
+
+    def mouse(self, cursor, ray, left, click, released):
         """One mouse event. `click` is a press and release in one event."""
         from .state import DRAG_PIXELS, Hover
         state = self.state
         if self.start_ray is None:
-            if left and not click:
+            if click:
+                self._pick_border(cursor)
+            elif left:
                 if state.reference is None:
                     state._message("Contours need a reference on the first input.")
                     state.cancelled = True
@@ -211,6 +255,8 @@ class ContourTool:
                 self._add(ring)
             elif moved:
                 state._message("The line doesn't cross the reference.")
+            else:
+                self._pick_border(cursor)
             state._show(Hover(), None)
             self.show()
             return
@@ -225,8 +271,7 @@ class ContourTool:
         if ring is None or self.start_ray is not None:
             return False
         if self.band is not None and self.band.border is not None:
-            self.state._message("The segment count follows the border this ring is joined to.")
-            return True
+            return False  # the count follows the border, so the wheel zooms
         lowest = 3 if ring.closed else 1
         count = min(max(self.count + step, lowest), MAX_SEGMENTS)
         self._update(count, count_changed=True)
@@ -259,7 +304,10 @@ class ContourTool:
         state._message("Contour segments: %d" % count)
 
     def show(self):
-        """Draw the pending ring."""
+        """Draw the pending ring or the picked border."""
+        if self.picked is not None:
+            self._show_picked()
+            return
         if self.pending is None:
             return
         points = self._points(self.pending, self.count)
@@ -268,3 +316,14 @@ class ContourTool:
             points = list(map(self.state.symmetry.reflect, points))
             line = list(map(self.state.symmetry.reflect, line))
         self.state.overlay.set_selection(points, [line], [])
+
+    def _show_picked(self):
+        state, mesh = self.state, self.state.mesh
+        ids = self._picked_run(True) or self._picked_run(False) or list(self.picked)
+        line = [mesh.points[p] for p in ids]
+        if self._picked_run(True):
+            line += line[:1]
+        lines = [line]
+        if state.symmetry.enabled:
+            lines.append(list(map(state.symmetry.reflect, line)))
+        state.overlay.set_selection([], lines, [])

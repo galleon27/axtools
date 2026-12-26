@@ -660,7 +660,7 @@ class GestureTests(StateBase):
         self.menu("collapse")
         self.assertEqual(self.counts(), (13, 8))
         self.menu("circle")
-        self.assertIn("Select mode", self.viewer.message)
+        self.assertIn("first", self.viewer.message)
 
     def test_symmetry_reflects_the_cursor(self):
         self.node.parm("symmetry").set(1)
@@ -736,7 +736,7 @@ class HudTests(StateBase):
         app = QtWidgets.QApplication.instance() or QtWidgets.QApplication([])
         panel = panels.ToolInfoPanel()
         panel.addRows(state.HUD)  # what setTemplate does after the title
-        for item, mode in (("mode_cut", "cut"), ("mode_select", "select"),
+        for item, mode in (("mode_cut", "cut"), ("mode_contour", "contour"),
                            ("mode_draw", "draw")):
             self.state.onMenuAction({"node": self.node, "menu_item": item})
             panel.updateRows(self.viewer.hud)
@@ -1018,7 +1018,6 @@ class CutTests(StateBase):
 class SelectTests(StateBase):
     def setUp(self):
         super().setUp()
-        self.menu("mode_select")
         self.select = self.state.select
 
     def double(self, pos, **keys):
@@ -1042,7 +1041,7 @@ class SelectTests(StateBase):
         self.click((1.5, 1.5), shift=True)
         self.assertEqual(self.picked(), (0, 1, 1))
         self.assertEqual([len(k) for k in self.overlay.selection], [0, 1, 1])
-        self.click((1.5, 1), ctrl=True)
+        self.click((1.5, 1), shift=True)
         self.assertEqual(self.picked(), (0, 0, 1))
         self.click((-5, -5))
         self.assertEqual(self.picked(), (0, 0, 0))
@@ -1054,8 +1053,6 @@ class SelectTests(StateBase):
         self.assertEqual(self.picked(), (0, 3, 0))
         self.double((3, 1.5), shift=True)  # border: this side only
         self.assertEqual(self.picked(), (0, 6, 0))
-        self.double((1.5, 1), ctrl=True)
-        self.assertEqual(self.picked(), (0, 3, 0))
 
     def test_double_click_goes_around_a_square_hole(self):
         mesh = grid_mesh(4, 4)
@@ -1066,14 +1063,12 @@ class SelectTests(StateBase):
 
     def test_toggle(self):
         self.give(grid_mesh(3, 3))
-        self.click((1.5, 1.5), ctrl=True, shift=True)
+        self.click((1.5, 1.5), shift=True)
         self.assertEqual(self.picked(), (0, 0, 1))
-        self.click((1.5, 1.5), ctrl=True, shift=True)
+        self.click((1.5, 1.5), shift=True)
         self.assertEqual(self.picked(), (0, 0, 0))
-        self.double((1.5, 1), ctrl=True, shift=True)
+        self.double((1.5, 1), shift=True)
         self.assertEqual(self.picked(), (0, 3, 0))
-        self.double((1.5, 1), ctrl=True, shift=True)
-        self.assertEqual(self.picked(), (0, 0, 0))
 
     def test_hold_a_selects_between_edges(self):
         self.give(grid_mesh(5, 3))
@@ -1092,7 +1087,7 @@ class SelectTests(StateBase):
         self.click((4, 2.5), shift=True)  # a row of parallel edges
         self.assertEqual(self.picked(), (0, 8, 0))
         self.hold("a", down=False)
-        self.click((2, 2.5), ctrl=True)
+        self.click((2, 2.5), shift=True)
         self.hold("a")
         self.click((3, 2.5), ctrl=True)
         self.assertEqual(self.picked(), (0, 6, 0))
@@ -1135,7 +1130,7 @@ class SelectTests(StateBase):
         self.click((2.5, 2.5))
         self.assertEqual(self.picked(), (0, 0, 5))
         self.hold("a", down=False)
-        self.click((2.5, 0.5), ctrl=True)
+        self.click((2.5, 0.5), shift=True)
         self.hold("a")
         self.click((2.5, 2.5), ctrl=True)
         self.assertEqual(self.picked(), (0, 0, 2))
@@ -1164,8 +1159,6 @@ class SelectTests(StateBase):
         self.assertEqual(self.picked(), (0, 0, 5))
         self.double((1.5, 1.7), shift=True)
         self.assertEqual(self.picked(), (0, 0, 7))
-        self.double((1.7, 1.5), ctrl=True)
-        self.assertEqual(self.picked(), (0, 0, 2))
 
     def test_key_repeat_does_not_release_a(self):
         self.give(grid_mesh(5, 3))
@@ -1212,8 +1205,8 @@ class SelectTests(StateBase):
 
     def test_hints(self):
         self.give(grid_mesh(3, 3))
-        self.assertEqual(self.viewer.hint, state.HINTS["select"])
-        self.assertIn("Click points", self.viewer.message)
+        self.assertEqual(self.viewer.hint, state.HINTS["draw"])
+        self.assertIn("place dots", self.viewer.message)
         self.click((1.5, 1.5))
         self.assertEqual(self.viewer.message, "Middle-click to clear selection.")
         self.menu("straighten")  # a message replaces the prompt until the next click
@@ -1244,13 +1237,15 @@ class SelectTests(StateBase):
         self.assertEqual(self.picked(), (0, 3, 0))
 
     def test_hold_keys_belong_to_their_mode(self):
+        self.menu("mode_cut")
+        self.assertFalse(self.hold("a"))
         self.assertFalse(self.hold("b"))
         self.menu("mode_draw")
-        self.assertFalse(self.hold("a"))
+        self.assertTrue(self.hold("a"))
         self.assertTrue(self.hold("b"))
 
-    def test_double_click_does_nothing_while_drawing(self):
-        self.menu("mode_draw")
+    def test_double_click_does_nothing_while_cutting(self):
+        self.menu("mode_cut")
         self.assertFalse(self.state.onMouseDoubleClickEvent(
             {"node": self.node, "ui_event": DoubleClickEvent()}))
 
@@ -1260,13 +1255,35 @@ class SelectTests(StateBase):
         self.assertEqual(len(self.overlay.hover.lines[0][0]), 4)
         self.mouse((2.2, 1.2), hou.uiEventReason.Changed)
         self.assertEqual(self.picked(), (0, 0, 2))
-        self.drag((2.2, 1.2), (0.5, 0.8))  # any direction; no whole face
-        self.assertEqual(self.picked(), (0, 1, 0))
-        self.drag((0.8, 0.8), (1.2, 1.2))
+        self.drag((3.5, 1.2), (0.5, 0.8))  # any direction; no whole face
+        self.assertEqual(self.picked(), (0, 2, 0))
+        self.drag((3.5, 0.8), (2.8, 1.2))
         self.assertEqual(self.picked(), (1, 0, 0))
-        self.drag((-0.5, -0.5), (4, 4), shift=True)
-        self.assertEqual(self.picked(), (1, 0, 9))
-        self.drag((-0.5, -0.5), (4, 4), ctrl=True)
+        self.click((-5, -5))
+        self.assertEqual((self.picked(), self.counts()), ((0, 0, 0), (16, 9)))
+
+    def test_click_on_empty_space_clears_before_it_places(self):
+        self.give(grid_mesh(1, 1))
+        undos = self.undo_count()
+        for clicker in (self.click, lambda pos: self.drag(pos, pos)):
+            self.click((0.5, 0.5))
+            clicker((3, 3))
+            self.assertEqual((self.picked(), self.undo_count()), ((0, 0, 0), undos))
+        self.drag((3, 3), (3, 3))
+        self.assertEqual((len(self.stored().points), self.undo_count()), (5, undos + 1))
+        self.assertEqual(hou.undos.undoLabels()[0], "Place Dot")
+
+    def test_dragging_an_element_keeps_the_selection(self):
+        self.give(grid_mesh(2, 1))
+        self.click((1.5, 0.5))
+        self.drag((0, 0), (-0.2, -0.2), (-0.5, -0.5))
+        self.assertTrue(self.at(-0.5, -0.5))
+        self.assertEqual(self.picked(), (0, 0, 1))
+
+    def test_starting_a_stroke_clears_the_selection(self):
+        self.give(grid_mesh(1, 1))
+        self.click((0.5, 0.5))
+        self.drag((3, 0), (3, 0.5), (3, 1), ctrl=True)
         self.assertEqual(self.picked(), (0, 0, 0))
 
     def test_box_skips_hidden_points(self):
@@ -1321,7 +1338,8 @@ class SelectTests(StateBase):
 
     def test_circle(self):
         self.give(grid_mesh(4, 4))
-        self.drag((0.5, 0.5), (3.5, 3.5))
+        for pos in ((1.5, 1.5), (2.5, 1.5), (1.5, 2.5), (2.5, 2.5)):
+            self.click(pos, shift=True)
         self.assertEqual(self.picked(), (0, 0, 4))
         self.menu("circle")
         self.assertEqual(self.picked(), (0, 0, 4))
@@ -1334,7 +1352,8 @@ class SelectTests(StateBase):
     def test_half_circle_with_symmetry(self):
         self.node.parm("symmetry").set(1)
         self.give(grid_mesh(3, 4))
-        self.drag((-0.2, 0.8), (1.2, 3.2))
+        for pos in ((0.5, 1.5), (0.5, 2.5)):
+            self.click(pos, shift=True)
         self.assertEqual(self.picked(), (0, 0, 2))
         self.menu("circle")
         ring = [qm.length(qm.sub(pos, (0, 2, 0))) for pos in self.stored().points.values()]
@@ -1385,7 +1404,7 @@ class SelectTests(StateBase):
         self.hover((9, 9))
         self.assertEqual((self.picked(), self.counts()), ((0, 0, 0), (16, 9)))
         self.click((1.5, 1.5))
-        self.menu("mode_draw")
+        self.menu("mode_cut")
         self.assertEqual(self.picked(), (0, 0, 0))
 
     def test_selection_survives_orbiting(self):
@@ -1396,7 +1415,7 @@ class SelectTests(StateBase):
         self.assertEqual(len(self.overlay.selection[2]), 1)
 
     def test_nothing_selected(self):
-        self.menu("collapse")
+        self.menu("circle")
         self.assertIn("first", self.viewer.message)
 
 
@@ -1456,15 +1475,15 @@ class ContourTests(StateBase):
         self.node.parm("contour_segments").set(7)
         self.stroke(2.0)
         self.assertEqual(self.counts_stored(), (36, 24))
-        self.assertTrue(self.wheel(1, ctrl=True))  # locked to the border
+        self.assertFalse(self.wheel(1))  # locked to the border, so it zooms
         self.assertEqual(self.counts_stored(), (36, 24))
 
     def test_count_and_rotation(self):
         self.stroke(0.0)
-        self.assertTrue(self.wheel(-1, ctrl=True))
+        self.assertTrue(self.wheel(-1))
         self.assertEqual(len(self.overlay.selection[0]), 11)
         self.stroke(1.0)
-        self.assertTrue(self.wheel(-1, ctrl=True))
+        self.assertTrue(self.wheel(-1))
         self.assertEqual(self.counts_stored(), (20, 10))
         before = sorted(self.stored().points.values())
         self.assertTrue(self.wheel(1, shift=True))
@@ -1472,12 +1491,54 @@ class ContourTests(StateBase):
         self.assertNotEqual(sorted(self.stored().points.values()), before)
         self.assertOnTube()
 
+    def test_escape_gives_the_wheel_back_to_zoom(self):
+        self.assertFalse(self.wheel(1))
+        self.stroke(0.0)
+        self.stroke(1.0)
+        self.assertFalse(self.wheel(1, ctrl=True))
+        self.assertTrue(self.key("Esc"))
+        self.assertFalse(self.wheel(1))
+
     def test_escape_discards_the_waiting_ring(self):
         self.stroke(0.0)
         self.assertTrue(self.key("Esc"))
         self.assertEqual(self.overlay.selection[0], [])
         self.stroke(1.0)
         self.assertEqual(self.counts_stored(), (0, 0))
+
+    def quad_on_tube(self):
+        """A quad drawn in Quad Draw mode, in front of the tube."""
+        self.menu("mode_draw")
+        ref = project.Reference(self.node.input(0).geometry())
+        flat = [(-0.4, -1.4, 1), (0.4, -1.4, 1), (0.4, -0.8, 1), (-0.4, -0.8, 1)]
+        self.give(qm.QuadMesh(ref.project(flat), [(0, 1, 2, 3)]))
+        self.menu("mode_contour")
+
+    def test_first_ring_leaves_drawn_quads_alone(self):
+        self.quad_on_tube()
+        self.stroke(0.0)
+        self.assertEqual(self.counts_stored(), (4, 1))
+        self.stroke(1.0)
+        self.assertEqual(self.counts_stored(), (28, 13))
+        self.stroke(2.0)  # chains to the rings made here
+        self.assertEqual(self.counts_stored(), (40, 25))
+
+    def test_picked_border_is_bridged(self):
+        self.quad_on_tube()
+        self.click((0.0, -0.8))
+        self.assertIsNotNone(self.state.contour.picked)
+        self.assertTrue(self.overlay.selection[1])
+        self.stroke(0.0)
+        self.assertEqual(self.counts_stored(), (8, 5))
+        self.assertIsNone(self.state.contour.picked)
+
+    def test_escape_drops_the_picked_border(self):
+        self.quad_on_tube()
+        self.click((0.0, -0.8))
+        self.assertTrue(self.key("Esc"))
+        self.assertEqual(self.overlay.selection[1], [])
+        self.stroke(0.0)
+        self.assertEqual(self.counts_stored(), (4, 1))
 
     def test_symmetry_makes_open_strips(self):
         self.node.parm("symmetry").set(1)
