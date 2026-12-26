@@ -116,6 +116,13 @@ class ScanTests(SceneCase):
         self.assertTrue(entry["exists"])
 
 
+    def test_filter_wildcards_stay_in_one_field(self):
+        blob = self.entry(self.file_node("C:/no/Tex/wood.exr", "geo_in").parm("file"))["_search_blob"]
+        for text, expected in (("tex*.exr", True), ("WOOD", True), ("wo?d", True),
+                               ("geo_in*.exr", False), ("w?d", False)):
+            self.assertEqual(bool(rm.wildcard_to_regex(text).search(blob)), expected, text)
+
+
 class EditTests(SceneCase):
     def test_channel_reference_edits_source_once(self):
         source = self.file_node("C:/no/a.bgeo").parm("file")

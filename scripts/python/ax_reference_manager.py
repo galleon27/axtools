@@ -422,8 +422,9 @@ def _make_entry(node, parm):
         "is_output":    is_output,
         "is_node_ref":  is_node_ref,
         "read_only":    read_only,
-        # Built once here rather than on every filter keystroke.
-        "_search_blob": " ".join([node.path(), node_type, parm.name(), raw, expanded]).lower(),
+        # Built once here rather than on every filter keystroke. One field per
+        # line, so a wildcard can't match across two fields.
+        "_search_blob": "\n".join([node.path(), node_type, parm.name(), raw, expanded]),
     }
 
 
@@ -780,8 +781,9 @@ class AXReferenceManagerWindow(QtWidgets.QWidget):
         row = QtWidgets.QHBoxLayout()
         row.setSpacing(4)
         self.search_box = QtWidgets.QLineEdit()
-        self.search_box.setPlaceholderText("Filter by node, type or path…")
-        self.search_box.setToolTip("Show only rows that contain this text (Ctrl+F)")
+        self.search_box.setPlaceholderText("Filter by node, type or path (* and ? are wildcards)")
+        self.search_box.setToolTip("Show only rows that contain this text (Ctrl+F)\n"
+                                   "* matches any text, ? matches one character. Example: tex*.exr")
         self.search_box.setClearButtonEnabled(True)
         self.search_box.textChanged.connect(lambda *_: self._search_timer.start())
         row.addWidget(self.search_box, 1)
@@ -822,7 +824,8 @@ class AXReferenceManagerWindow(QtWidgets.QWidget):
         row.addWidget(self.outputs_cb)
 
         self.abs_view_cb = QtWidgets.QCheckBox("Absolute paths")
-        self.abs_view_cb.setToolTip("Display full paths instead of $VARIABLES. Parameters don't change.")
+        self.abs_view_cb.setToolTip("Display full paths instead of $VARIABLES. Parameters don't change.\n"
+                                    "Unavailable while Find has text, because Replace edits the stored path.")
         self.abs_view_cb.toggled.connect(lambda *_: self._apply_filter())
         row.addWidget(self.abs_view_cb)
         root.addLayout(row)
@@ -929,22 +932,13 @@ class AXReferenceManagerWindow(QtWidgets.QWidget):
         QtWidgets.QVBoxLayout(self.table.viewport()).addWidget(self._empty_label)
 
     def _build_find_replace(self, root):
-        self.fr_toggle = QtWidgets.QToolButton()
-        self.fr_toggle.setText("Find / Replace   Ctrl+H")
-        self.fr_toggle.setCheckable(True)
-        self.fr_toggle.setAutoRaise(True)
-        self.fr_toggle.setArrowType(QtCore.Qt.ArrowType.RightArrow)
-        self.fr_toggle.setToolButtonStyle(QtCore.Qt.ToolButtonStyle.ToolButtonTextBesideIcon)
-        self.fr_toggle.toggled.connect(self._on_find_panel_toggled)
-        root.addWidget(self.fr_toggle)
-
-        self._fr_bar = QtWidgets.QWidget()
-        grid = QtWidgets.QGridLayout(self._fr_bar)
-        grid.setContentsMargins(0, 0, 0, 0)
+        grid = QtWidgets.QGridLayout()
         grid.setSpacing(4)
 
         self.find_edit = QtWidgets.QLineEdit()
         self.find_edit.setPlaceholderText("Find (* and ? are wildcards)")
+        self.find_edit.setToolTip("Text to replace in the listed paths (Ctrl+H)")
+        self.find_edit.setClearButtonEnabled(True)
         self.find_edit.textChanged.connect(lambda *_: self._on_find_changed())
         self.replace_edit = QtWidgets.QLineEdit()
         self.replace_edit.setPlaceholderText("Replace with")
@@ -967,14 +961,13 @@ class AXReferenceManagerWindow(QtWidgets.QWidget):
         row.addWidget(self.btn_replace_sel)
         row.addWidget(self.btn_replace_all)
         grid.addLayout(row, 1, 0, 1, 2)
-        self._fr_bar.hide()
-        root.addWidget(self._fr_bar)
+        root.addLayout(grid)
 
     def _build_shortcuts(self):
         Ctx = QtCore.Qt.ShortcutContext
         for widget, keys, slot, ctx in (
             (self, "Ctrl+F", self._focus_filter, Ctx.WidgetWithChildrenShortcut),
-            (self, "Ctrl+H", self.fr_toggle.toggle, Ctx.WidgetWithChildrenShortcut),
+            (self, "Ctrl+H", self._focus_find, Ctx.WidgetWithChildrenShortcut),
             (self, "F5", self._on_refresh_clicked, Ctx.WidgetWithChildrenShortcut),
             (self.table, "Ctrl+C", self._copy_paths, Ctx.WidgetShortcut),
             (self.table, "Return", self._select_nodes, Ctx.WidgetShortcut),
@@ -987,6 +980,10 @@ class AXReferenceManagerWindow(QtWidgets.QWidget):
     def _focus_filter(self):
         self.search_box.setFocus()
         self.search_box.selectAll()
+
+    def _focus_find(self):
+        self.find_edit.setFocus()
+        self.find_edit.selectAll()
 
     # -- Messages -----------------------------------------------------------
     def _show_result(self, text, failures=()):
@@ -1054,7 +1051,8 @@ class AXReferenceManagerWindow(QtWidgets.QWidget):
 
     def _apply_filter(self):
         selected = {e["key"] for e in self._selected_entries()}
-        text = self.search_box.text().lower()
+        text = self.search_box.text().strip()
+        text_rx = wildcard_to_regex(text) if text else None
         solo = self.btn_solo.isChecked()
         solo_paths = [n.path() for n in hou.selectedNodes()] if solo else []
 
@@ -1066,7 +1064,7 @@ class AXReferenceManagerWindow(QtWidgets.QWidget):
             if solo and not any(e["node_path"] == p or e["node_path"].startswith(p.rstrip("/") + "/")
                                 for p in solo_paths):
                 return False
-            return not text or text in e["_search_blob"]
+            return text_rx is None or bool(text_rx.search(e["_search_blob"]))
 
         # The counts follow every filter except the All/Missing/Found choice.
         rows = [e for e in self._entries if _passes(e)]
@@ -1102,7 +1100,8 @@ class AXReferenceManagerWindow(QtWidgets.QWidget):
         self._update_match_label()
 
     def _display_path(self, e):
-        return e["expanded"] if self.abs_view_cb.isChecked() else e["raw"]
+        absolute = self.abs_view_cb.isChecked() and self._find_pattern is None
+        return e["expanded"] if absolute else e["raw"]
 
     def _sort_filtered(self):
         if self._sort_col is None:
@@ -1422,21 +1421,16 @@ class AXReferenceManagerWindow(QtWidgets.QWidget):
         self._apply_changes(changes, "Make Relative", "Made relative:")
 
     # -- Find / Replace -----------------------------------------------------
-    def _on_find_panel_toggled(self, opened):
-        self.fr_toggle.setArrowType(QtCore.Qt.ArrowType.DownArrow if opened
-                                    else QtCore.Qt.ArrowType.RightArrow)
-        self._fr_bar.setVisible(opened)
-        # Replace edits the stored text, so show that text while it is open.
-        if opened:
-            self.abs_view_cb.setChecked(False)
-            self.find_edit.setFocus()
-        self.abs_view_cb.setEnabled(not opened)
-        self._on_find_changed()
-
     def _on_find_changed(self):
-        text = self.find_edit.text() if self.fr_toggle.isChecked() else ""
+        text = self.find_edit.text()
         self._find_pattern = wildcard_to_regex(text, self.match_case_cb.isChecked()) if text else None
         self._replace_str = self.replace_edit.text()
+        # Replace edits the stored text, so the table shows that text, not
+        # absolute paths, while there is something to find.
+        if self.abs_view_cb.isEnabled() == bool(text):
+            self.abs_view_cb.setEnabled(not text)
+            if self.abs_view_cb.isChecked():
+                self._apply_filter()
         self._update_match_label()
         self.table.viewport().update()
 
@@ -1586,11 +1580,15 @@ class RepathDialog(QtWidgets.QDialog):
         self.new_edit.setFocus()
 
     def _browse(self):
-        picked = hou.ui.selectFile(
-            title="New folder", collapse_sequences=False,
-            file_type=hou.fileType.Directory, chooser_mode=hou.fileChooserMode.Read)
+        # Not hou.ui.selectFile(): its window isn't a child of this modal
+        # dialog, so the dialog blocks it from taking any input.
+        start = next((folder for folder in (expand_keep_tokens(self.new_edit.text().strip()),
+                                            expand_keep_tokens(self.old_edit.text().strip()),
+                                            hou.text.expandString("$HIP"))
+                      if folder and os.path.isdir(folder)), "")
+        picked = QtWidgets.QFileDialog.getExistingDirectory(self, "New folder", start)
         if picked:
-            self.new_edit.setText(picked.rstrip("/"))
+            self.new_edit.setText(picked.replace("\\", "/").rstrip("/"))
 
     def _on_edited(self, *_):
         self.apply_btn.setEnabled(False)  # until the preview catches up
