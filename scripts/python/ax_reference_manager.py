@@ -638,7 +638,7 @@ MISS_RED = "#d06060"
 COL_STATUS, COL_NODE, COL_PARM, COL_PATH, COL_ACTIONS = range(5)
 COL_HEADERS = ["", "Node", "Parm", "Path", "Actions"]
 
-MODE_ALL, MODE_MISSING, MODE_FOUND = range(3)
+MODE_ALL, MODE_MISSING, MODE_FOUND, MODE_OUTPUTS = range(4)
 
 
 def _plural(n, word="path"):
@@ -937,9 +937,10 @@ class AXReferenceManagerWindow(QtWidgets.QWidget):
         row.setSpacing(4)
         self._mode_group = QtWidgets.QButtonGroup(self)
         self._mode_group.setExclusive(True)
-        for mode, tip in ((MODE_ALL, "List every path"),
+        for mode, tip in ((MODE_ALL, "List every file the scene reads"),
                           (MODE_MISSING, "List only files that don't exist"),
-                          (MODE_FOUND, "List only files that exist")):
+                          (MODE_FOUND, "List only files that exist"),
+                          (MODE_OUTPUTS, "List only files the scene writes, such as renders and caches")):
             btn = QtWidgets.QPushButton()
             btn.setCheckable(True)
             btn.setChecked(mode == MODE_ALL)
@@ -948,11 +949,6 @@ class AXReferenceManagerWindow(QtWidgets.QWidget):
             row.addWidget(btn)
         self._mode_group.idClicked.connect(lambda *_: self._apply_filter())
         row.addStretch()
-
-        self.outputs_cb = QtWidgets.QCheckBox("Outputs")
-        self.outputs_cb.setToolTip("Also list files the scene writes, such as renders and caches")
-        self.outputs_cb.toggled.connect(lambda *_: self._apply_filter())
-        row.addWidget(self.outputs_cb)
 
         self.abs_view_cb = QtWidgets.QCheckBox("Absolute paths")
         self.abs_view_cb.setToolTip("Display full paths instead of $VARIABLES. Parameters don't change.\n"
@@ -1253,8 +1249,6 @@ class AXReferenceManagerWindow(QtWidgets.QWidget):
         solo_paths = [n.path() for n in hou.selectedNodes()] if solo else []
 
         def _passes(e):
-            if e["is_output"] and not self.outputs_cb.isChecked():
-                return False
             if e["node_type"] in self._unchecked_types:
                 return False
             if solo and not any(e["node_path"] == p or e["node_path"].startswith(p.rstrip("/") + "/")
@@ -1262,12 +1256,15 @@ class AXReferenceManagerWindow(QtWidgets.QWidget):
                 return False
             return text_rx is None or bool(text_rx.search(e["_search_blob"]))
 
-        # The counts follow every filter except the All/Missing/Found choice.
-        rows = [e for e in self._entries if _passes(e)]
+        # The counts follow every filter except the choice between these lists.
+        passing = [e for e in self._entries if _passes(e)]
+        outputs = [e for e in passing if e["is_output"]]
+        rows = [e for e in passing if not e["is_output"]]
         missing = [e for e in rows if is_missing(e)]
-        found = [e for e in rows if e["exists"] and not e["is_output"]]
-        by_mode = {MODE_ALL: rows, MODE_MISSING: missing, MODE_FOUND: found}
-        for mode, label in ((MODE_ALL, "All"), (MODE_MISSING, "Missing"), (MODE_FOUND, "Found")):
+        found = [e for e in rows if e["exists"]]
+        by_mode = {MODE_ALL: rows, MODE_MISSING: missing, MODE_FOUND: found, MODE_OUTPUTS: outputs}
+        for mode, label in ((MODE_ALL, "All"), (MODE_MISSING, "Missing"), (MODE_FOUND, "Found"),
+                            (MODE_OUTPUTS, "Outputs")):
             btn = self._mode_group.button(mode)
             btn.setText(f"{label} {len(by_mode[mode])}")
             font = btn.font()
@@ -1285,7 +1282,7 @@ class AXReferenceManagerWindow(QtWidgets.QWidget):
                 message = "No file references in this scene"
             elif solo and not solo_paths:
                 message = "Select a node in Houdini to use Solo"
-            elif mode != MODE_ALL and any(e["exists"] is None for e in rows):
+            elif mode in (MODE_MISSING, MODE_FOUND) and any(e["exists"] is None for e in rows):
                 message = "Checking files…"
             elif mode == MODE_MISSING and rows:
                 message = "No missing files"
