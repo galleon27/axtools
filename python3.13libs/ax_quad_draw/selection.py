@@ -1,4 +1,4 @@
-"""Select mode of the AX Quad Draw state, and the actions that work on a selection."""
+"""Selection in Quad Draw mode, and the actions that work on a selection."""
 from time import monotonic
 
 from . import mesh as qm
@@ -42,7 +42,7 @@ class SelectTool:
 
     # ---- picking ---------------------------------------------------------------------------
 
-    def _pick(self, cursor):
+    def pick(self, cursor):
         """(points, edges, faces) sets holding the element under the cursor."""
         state = self.state
         point = state._point(cursor)
@@ -53,6 +53,25 @@ class SelectTool:
             return set(), {qm.edge_key(*found[0])}, set()
         face = state.picker.face(cursor.pos, cursor.direction)
         return set(), set(), {face} if face is not None else set()
+
+    def under(self, cursor):
+        """True if there is a point, edge or face under the cursor."""
+        return any(self.pick(cursor))
+
+    def click(self, cursor, toggle):
+        """Select the element under the cursor, or toggle it."""
+        self.shift = self.ctrl = toggle
+        self.moved = False
+        self._release(cursor, None)
+        self.show(cursor)
+
+    def moved_to(self, ray):
+        """True once the press in progress has turned into a drag."""
+        from .state import DRAG_PIXELS
+        if self.start_ray is not None:
+            distance = max(abs(a - b) for a, b in zip(ray.screen, self.start_ray.screen))
+            self.moved = self.moved or distance >= DRAG_PIXELS
+        return self.moved
 
     def _change(self, picked, shift, ctrl):
         points, edges, faces = picked
@@ -79,9 +98,7 @@ class SelectTool:
                     self._release(cursor, ray)
             self.show(cursor)
             return
-        from .state import DRAG_PIXELS
-        distance = max(abs(a - b) for a, b in zip(ray.screen, self.start_ray.screen))
-        self.moved = self.moved or distance >= DRAG_PIXELS
+        self.moved_to(ray)
         if released:
             self._release(cursor, ray)
             self.show(cursor)
@@ -94,7 +111,7 @@ class SelectTool:
             picked = self._in_box(ray)
             self.last_click = self.anchor = None
         else:
-            picked = self._pick(cursor) if cursor is not None else (set(), set(), set())
+            picked = self.pick(cursor) if cursor is not None else (set(), set(), set())
             click = picked, self.shift, self.ctrl
             if click != self.last_click:  # else it may be the second half of a double-click
                 self.last_click = click
@@ -417,7 +434,7 @@ class SelectTool:
         hover = Hover()
         if cursor is not None:
             mesh = self.state.mesh
-            points, edges, faces = self._pick(cursor)
+            points, edges, faces = self.pick(cursor)
             hover = Hover("select", points=[mesh.points[p] for p in points],
                           lines=[self.state._line(e) for e in edges],
                           faces=[self.state._line(mesh.faces[f])[0] for f in faces])
