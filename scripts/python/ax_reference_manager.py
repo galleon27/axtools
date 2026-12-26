@@ -933,7 +933,16 @@ class AXReferenceManagerWindow(QtWidgets.QWidget):
                                    "Scan the scene again (F5)", "BUTTONS_reload"))
         root.addLayout(row)
 
-        row = QtWidgets.QHBoxLayout()
+        # Lists on the left, actions on the right. See _fit_tool_row().
+        self._tool_row = QtWidgets.QWidget()
+        # Fits the narrow version; the full width would stop the panel from shrinking.
+        self._tool_row.setMinimumWidth(480)
+        self._tool_layout = QtWidgets.QBoxLayout(QtWidgets.QBoxLayout.Direction.LeftToRight, self._tool_row)
+        self._tool_layout.setContentsMargins(0, 0, 0, 0)
+        self._tool_layout.setSpacing(5)
+        self._mode_bar = QtWidgets.QWidget()
+        row = QtWidgets.QHBoxLayout(self._mode_bar)
+        row.setContentsMargins(0, 0, 0, 0)
         row.setSpacing(4)
         self._mode_group = QtWidgets.QButtonGroup(self)
         self._mode_group.setExclusive(True)
@@ -949,27 +958,15 @@ class AXReferenceManagerWindow(QtWidgets.QWidget):
             row.addWidget(btn)
         self._mode_group.idClicked.connect(lambda *_: self._apply_filter())
         row.addStretch()
+        self._tool_layout.addWidget(self._mode_bar)
 
-        self.abs_view_cb = QtWidgets.QCheckBox("Absolute paths")
-        self.abs_view_cb.setToolTip("Display full paths instead of $VARIABLES. Parameters don't change.\n"
-                                    "Unavailable while Find has text, because Replace edits the stored path.")
-        self.abs_view_cb.toggled.connect(lambda *_: self._apply_filter())
-        row.addWidget(self.abs_view_cb)
-        root.addLayout(row)
-
-        self._build_type_popup()
-        self._build_table()
-        root.addWidget(self.table, 1)
-        self._build_find_replace(root)
-
-        # ---- action bar ----
-        row = QtWidgets.QHBoxLayout()
+        self._action_bar = QtWidgets.QWidget()
+        row = QtWidgets.QHBoxLayout(self._action_bar)
+        row.setContentsMargins(0, 0, 0, 0)
         row.setSpacing(4)
-        self.selection_label = QtWidgets.QLabel()
-        self.selection_label.setStyleSheet("font-weight:bold;")
-        row.addWidget(self.selection_label)
         row.addStretch()
-
+        abs_tip = "Replace $VARIABLES with full paths. Frame and UDIM tokens are kept."
+        rel_tip = "Replace the start of full paths with $HIP, $JOB or another matching variable"
         self.btn_relink = self._button(
             "Relink…", self._relink_selected,
             "One row: pick a new file. Several rows: move them to a new folder.")
@@ -979,19 +976,32 @@ class AXReferenceManagerWindow(QtWidgets.QWidget):
         self.btn_search = self._button(
             "Search Directory…", self._search_in_directory,
             "Look for the selected files, or all missing files, in a folder and its subfolders")
-        for btn in (self.btn_relink, self.btn_repath, self.btn_search):
-            row.addWidget(btn)
-
+        self.btn_make_abs = self._button("Make Absolute", self._make_absolute, abs_tip)
+        self.btn_make_rel = self._button("Make Relative", self._make_relative, rel_tip)
+        # Stands in for the two buttons above when the panel is narrow.
         self.btn_more = QtWidgets.QPushButton("More")
         menu = QtWidgets.QMenu(self.btn_more)
         menu.setToolTipsVisible(True)
-        act = menu.addAction("Make Absolute", self._make_absolute)
-        act.setToolTip("Replace $VARIABLES with full paths. Frame and UDIM tokens are kept.")
-        act = menu.addAction("Make Relative", self._make_relative)
-        act.setToolTip("Replace the start of full paths with $HIP, $JOB or another matching variable")
+        menu.addAction("Make Absolute", self._make_absolute).setToolTip(abs_tip)
+        menu.addAction("Make Relative", self._make_relative).setToolTip(rel_tip)
         self.btn_more.setMenu(menu)
-        row.addWidget(self.btn_more)
-        root.addLayout(row)
+        self.btn_more.hide()
+        for btn in (self.btn_relink, self.btn_repath, self.btn_search,
+                    self.btn_make_abs, self.btn_make_rel, self.btn_more):
+            row.addWidget(btn)
+
+        self.abs_view_cb = QtWidgets.QCheckBox("Absolute paths")
+        self.abs_view_cb.setToolTip("Display full paths instead of $VARIABLES. Parameters don't change.\n"
+                                    "Unavailable while Find has text, because Replace edits the stored path.")
+        self.abs_view_cb.toggled.connect(lambda *_: self._apply_filter())
+        row.addWidget(self.abs_view_cb)
+        self._tool_layout.addWidget(self._action_bar, 1)
+        root.addWidget(self._tool_row)
+
+        self._build_type_popup()
+        self._build_table()
+        root.addWidget(self.table, 1)
+        self._build_find_replace(root)
 
         # ---- result line ----
         self.status_label = QtWidgets.QLabel()
@@ -999,7 +1009,12 @@ class AXReferenceManagerWindow(QtWidgets.QWidget):
         self.status_label.setSizePolicy(QtWidgets.QSizePolicy.Policy.Ignored,
                                         QtWidgets.QSizePolicy.Policy.Preferred)
         self.status_label.linkActivated.connect(lambda *_: self._show_failures())
-        root.addWidget(self.status_label)
+        row = QtWidgets.QHBoxLayout()
+        row.addWidget(self.status_label, 1)
+        self.selection_label = QtWidgets.QLabel()
+        self.selection_label.setStyleSheet("font-weight:bold;")
+        row.addWidget(self.selection_label)
+        root.addLayout(row)
 
     def _build_type_popup(self):
         self._type_popup = QtWidgets.QFrame(self, QtCore.Qt.WindowType.Popup)
@@ -1236,8 +1251,26 @@ class AXReferenceManagerWindow(QtWidgets.QWidget):
         self._sel_timer.start()
         super().showEvent(event)
 
+    def _fit_tool_row(self):
+        """Wrap the actions below the list buttons, then shorten them, to fit the width."""
+        def _width(*widgets):
+            return sum(w.sizeHint().width() + 4 for w in widgets)
+
+        room = self.width() - 12  # window margins
+        modes = _width(*self._mode_group.buttons())
+        shared = _width(self.btn_relink, self.btn_repath, self.btn_search, self.abs_view_cb)
+        actions = shared + _width(self.btn_make_abs, self.btn_make_rel)
+        Direction = QtWidgets.QBoxLayout.Direction
+        one_row = modes + actions + 10 <= room
+        self._tool_layout.setDirection(Direction.LeftToRight if one_row else Direction.TopToBottom)
+        full = one_row or actions <= room
+        self.btn_make_abs.setVisible(full)
+        self.btn_make_rel.setVisible(full)
+        self.btn_more.setVisible(not full)
+
     def resizeEvent(self, event):
         super().resizeEvent(event)
+        self._fit_tool_row()
         # In a narrow panel the path needs the room; the node tooltip has the parm.
         self.table.setColumnHidden(COL_PARM, self.width() < 600)
 
@@ -1270,6 +1303,7 @@ class AXReferenceManagerWindow(QtWidgets.QWidget):
             font = btn.font()
             font.setBold(btn.isChecked())
             btn.setFont(font)
+        self._fit_tool_row()  # the counts change the button widths
 
         mode = self._mode_group.checkedId()
         self._filtered = list(by_mode[mode])
@@ -1418,13 +1452,15 @@ class AXReferenceManagerWindow(QtWidgets.QWidget):
         self.table.setEnabled(not scanning)
         if scanning:
             for btn in (self.btn_relink, self.btn_replace_sel, self.btn_replace_all,
-                        self.btn_more, self.btn_repath, self.btn_search):
+                        self.btn_make_abs, self.btn_make_rel, self.btn_more,
+                        self.btn_repath, self.btn_search):
                 btn.setEnabled(False)
             return
         self.btn_relink.setEnabled(count > 0)
         self.btn_replace_sel.setEnabled(count > 0)
         self.btn_replace_all.setEnabled(bool(self._filtered))
-        self.btn_more.setEnabled(bool(self._filtered))
+        for btn in (self.btn_make_abs, self.btn_make_rel, self.btn_more):
+            btn.setEnabled(bool(self._filtered))
         # Without a selection these act on all missing files, so wait until
         # every file has been checked.
         has_targets = bool(self._targets()) and (
