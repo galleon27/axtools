@@ -76,13 +76,13 @@ BLOCKED_NODE_TYPES = {
     "localscheduler", "hqueue_scheduler", "deadline_scheduler",
     "tractor_scheduler", "pdg_scheduler",
     "topnet", "taskgraph",
-    "fetch", "null", "merge", "split", "switch", "output",
+    "fetch", "merge", "split", "switch", "output",
     "wedge", "partitionbyattribute", "partitionbyframe",
     "attributecreate", "attributedelete", "attributepromote",
     "waitforall", "genericgenerator", "pythonscript",
     "ropfetch", "ropgeometry", "invokepdg",
     "lopnet", "dopnet", "chopnet", "cop2net",
-    "subnet", "subnetconnector",
+    "subnetconnector",
 }
 
 BLOCKED_PARM_NAMES = {
@@ -131,6 +131,8 @@ OUTPUT_PARMS = {
     ("rop_geometry", "sopoutput"),
     ("karma", "picture"),
 }
+
+OUTPUT_PARM_NAMES = {"outputfilepath", "framelistfile", "savepath"}
 
 # Per-frame and per-tile tokens. They must survive every edit: expanding them
 # would turn a sequence or a UDIM set into a single file.
@@ -419,14 +421,25 @@ def _known_parms(node, type_name):
                 i += 1
 
 
-def _fallback_parms(node):
+def _file_parms(node, type_name, cache):
+    """Parms that Houdini itself treats as file paths, such as USD light textures.
+
+    hou.fileReferences() would list these too, but it is one blocking call that
+    can take minutes in a production scene.
+    """
     for parm in node.parms():
         name = parm.name()
-        if name in BLOCKED_PARM_NAMES or not FALLBACK_PARM_RE.match(name):
-            continue
-        tmpl = parm.parmTemplate()
-        if (tmpl.type() == hou.parmTemplateType.String
-                and tmpl.stringType() == hou.stringParmType.FileReference):
+        key = (type_name, name)
+        is_file = cache.get(key)
+        if is_file is None:
+            tmpl = parm.parmTemplate()
+            is_file = cache[key] = (
+                name not in BLOCKED_PARM_NAMES
+                and tmpl.type() == hou.parmTemplateType.String
+                and (tmpl.stringType() == hou.stringParmType.FileReference
+                     or bool(FALLBACK_PARM_RE.match(name))))
+        # Untouched defaults (default.pic, temp folders) aren't the user's links.
+        if is_file and not parm.isAtDefault():
             yield parm
 
 
@@ -437,6 +450,7 @@ def scan_nodes(root=None):
     None still need a disk check.
     """
     seen = set()
+    is_file_parm = {}
 
     def _entry(parm):
         if parm.path() in seen:
@@ -460,30 +474,15 @@ def scan_nodes(root=None):
         try:
             type_name = node.type().name()
             if type_name.split("::")[0] not in BLOCKED_NODE_TYPES:
-                found = [e for e in map(_entry, _known_parms(node, type_name)) if e]
-                if not found:
-                    found = [e for e in map(_entry, _fallback_parms(node)) if e]
+                for parms in (_known_parms(node, type_name),
+                              _file_parms(node, type_name, is_file_parm)):
+                    found.extend(e for e in map(_entry, parms) if e)
             if not (isinstance(node, hou.OpNode) and node.isLockedHDA()):
                 stack.extend(reversed(node.children()))
         except hou.ObjectWasDeleted:  # the scene changed while paused
             pass
         yield from found
         yield None
-
-    # Houdini's own list covers parms the name-based scan can't know about,
-    # such as USD light textures.
-    prefix = root.path().rstrip("/") + "/" if root else "/"
-    for parm, _path in hou.fileReferences():
-        entry = None
-        try:
-            if (parm is not None and parm.name() not in BLOCKED_PARM_NAMES
-                    and parm.path().startswith(prefix)
-                    and not parm.node().isInsideLockedHDA()
-                    and parm.node().type().name().split("::")[0] not in BLOCKED_NODE_TYPES):
-                entry = _entry(parm)
-        except hou.ObjectWasDeleted:
-            pass
-        yield entry
 
 
 def collect_nodes(root=None):
@@ -524,6 +523,7 @@ def _make_entry(node, parm):
     node_type = node.type().name()
     is_output = not is_node_ref and (
         parm.parmTemplate().tags().get("filechooser_mode") == "write"
+        or parm.name() in OUTPUT_PARM_NAMES
         or (node.type().nameComponents()[2], parm.name()) in OUTPUT_PARMS
     )
 

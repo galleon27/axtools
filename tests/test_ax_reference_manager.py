@@ -7,6 +7,7 @@ import sys
 import tempfile
 import time
 import unittest
+from unittest import mock
 
 import hou
 
@@ -137,6 +138,22 @@ class ScanTests(SceneCase):
                                ("geo_in*.exr", False), ("w?d", False)):
             self.assertEqual(bool(rm.wildcard_to_regex(text).search(blob)), expected, text)
 
+
+    def test_spare_file_parms(self):
+        ctrl = self.geo.createNode("null", "ctrl")
+        for name, default in (("image_sequence_a", ""), ("untouched", "C:/no/default.exr")):
+            ctrl.addSpareParmTuple(hou.StringParmTemplate(
+                name, name, 1, default_value=(default,), string_type=hou.stringParmType.FileReference))
+        ctrl.parm("image_sequence_a").set("C:/no/a.$F4.jpg")
+        entries = self.entries()
+        self.assertIn(ctrl.parm("image_sequence_a").path(), entries)
+        self.assertNotIn(ctrl.parm("untouched").path(), entries)
+
+    def test_scan_avoids_blocking_call(self):
+        # hou.fileReferences() can freeze Houdini for minutes in a real scene.
+        self.file_node("C:/no/a.exr")
+        with mock.patch.object(hou, "fileReferences", side_effect=AssertionError):
+            self.assertEqual(len(rm.collect_nodes()), 1)
 
     def test_scan_survives_scene_changes(self):
         nodes = [self.file_node(f"C:/no/{i}.exr", f"n{i}") for i in range(5)]
