@@ -10,7 +10,10 @@ and presents a UI to view and relink their file paths, natively inheriting Houdi
 import glob
 import html
 import os
+import queue
 import re
+import threading
+import time
 
 import hou
 from PySide6 import QtWidgets, QtCore, QtGui
@@ -205,6 +208,101 @@ def path_exists(template):
     return any(rx.match(os.path.basename(p)) for p in glob.iglob("".join(out)))
 
 
+_NUMBER_RE = re.compile(r"-?\d+(?:\.\d+)?")
+
+
+def _check_folder(folder, templates):
+    """{template: exists} for absolute paths in one folder. Doesn't use hou."""
+    if PATH_TOKEN_RE.search(folder):
+        return {t: path_exists(t) for t in templates}
+    has_tokens = any(PATH_TOKEN_RE.search(t) for t in templates)
+    if not has_tokens and len(templates) <= 8:
+        return {t: os.path.exists(t) for t in templates}
+
+    # One listing answers for every path in the folder.
+    try:
+        files = os.listdir(folder + "/")
+    except OSError:
+        return {t: not PATH_TOKEN_RE.search(t) and os.path.exists(t) for t in templates}
+    names = {os.path.normcase(f) for f in files}
+    by_shape = {}  # "a.#.exr": [every numbered a.*.exr]
+    if has_tokens:
+        for f in files:
+            by_shape.setdefault(_NUMBER_RE.sub("#", f.lower()), []).append(f)
+
+    result = {}
+    for t in templates:
+        name = os.path.basename(t)
+        if PATH_TOKEN_RE.search(name):
+            sample = PATH_TOKEN_RE.sub(
+                lambda m: "u0_v0" if m.group().lower() == "<uvtile>" else "0", name)
+            rx = filename_regex(name)
+            shape = _NUMBER_RE.sub("#", sample.lower())
+            result[t] = any(rx.match(f) for f in by_shape.get(shape, ()))
+        else:
+            result[t] = os.path.normcase(name) in names if name else True
+    return result
+
+
+class FileCheck:
+    """Checks which absolute paths exist, on background threads.
+
+    Slow or offline drives then never block Houdini. Call take() regularly
+    from the main thread until done is True.
+    """
+    THREADS = 8
+
+    def __init__(self, templates):
+        folders = {}
+        for t in set(templates):
+            folders.setdefault(os.path.dirname(t), []).append(t)
+        self._jobs = queue.SimpleQueue()
+        self._results = queue.SimpleQueue()
+        self._cancelled = False
+        self._drives = {}
+        self.remaining = sum(len(ts) for ts in folders.values())
+        for job in folders.items():
+            self._jobs.put(job)
+        # Daemon threads: one stuck on a dead server can't keep Houdini open.
+        for _ in range(min(self.THREADS, len(folders))):
+            threading.Thread(target=self._work, daemon=True).start()
+
+    def _work(self):
+        while not self._cancelled:
+            try:
+                folder, templates = self._jobs.get_nowait()
+            except queue.Empty:
+                return
+            try:
+                # An offline drive or share is only waited for once per thread.
+                drive = os.path.splitdrive(folder)[0]
+                if drive not in self._drives:
+                    self._drives[drive] = os.path.exists(drive + "/")
+                online = self._drives[drive]
+                result = _check_folder(folder, templates) if online else dict.fromkeys(templates, False)
+            except (OSError, ValueError):
+                result = dict.fromkeys(templates, False)
+            self._results.put(result)
+
+    @property
+    def done(self):
+        return self.remaining == 0
+
+    def take(self):
+        """Results that arrived since the last call, as {path: exists}."""
+        found = {}
+        while True:
+            try:
+                found.update(self._results.get_nowait())
+            except queue.Empty:
+                break
+        self.remaining -= len(found)
+        return found
+
+    def cancel(self):
+        self._cancelled = True
+
+
 def retokenize(template, picked):
     """If picked is one frame/tile of template's file name, put the token back."""
     if PATH_TOKEN_RE.search(os.path.basename(template)):
@@ -332,53 +430,69 @@ def _fallback_parms(node):
             yield parm
 
 
-def collect_nodes(root=None):
-    results = []
+def scan_nodes(root=None):
+    """Yield an entry per file path, and None in between.
+
+    The None values let the caller pause the scan. Entries with "exists" set to
+    None still need a disk check.
+    """
     seen = set()
 
-    def _add(parm):
+    def _entry(parm):
         if parm.path() in seen:
-            return False
+            return None
         try:
             value = parm.eval()
             if not isinstance(value, str) or not _looks_like_path(value):
-                return False
+                return None
             entry = _make_entry(parm.node(), parm)
             if BLOCKED_VALUE_PATTERNS.match(entry["raw"]):
-                return False
+                return None
         except hou.Error:
-            return False
+            return None
         seen.add(parm.path())
-        results.append(entry)
-        return True
+        return entry
 
-    def _walk(node):
-        type_name = node.type().name()
-        if type_name.split("::")[0] not in BLOCKED_NODE_TYPES:
-            found = [_add(p) for p in _known_parms(node, type_name)]
-            if not any(found):
-                for parm in _fallback_parms(node):
-                    _add(parm)
-        if isinstance(node, hou.OpNode) and node.isLockedHDA():
-            return
-        for child in node.children():
-            _walk(child)
-
-    _walk(root or hou.node("/"))
+    stack = [root or hou.node("/")]
+    while stack:
+        node = stack.pop()
+        found = []
+        try:
+            type_name = node.type().name()
+            if type_name.split("::")[0] not in BLOCKED_NODE_TYPES:
+                found = [e for e in map(_entry, _known_parms(node, type_name)) if e]
+                if not found:
+                    found = [e for e in map(_entry, _fallback_parms(node)) if e]
+            if not (isinstance(node, hou.OpNode) and node.isLockedHDA()):
+                stack.extend(reversed(node.children()))
+        except hou.ObjectWasDeleted:  # the scene changed while paused
+            pass
+        yield from found
+        yield None
 
     # Houdini's own list covers parms the name-based scan can't know about,
     # such as USD light textures.
     prefix = root.path().rstrip("/") + "/" if root else "/"
     for parm, _path in hou.fileReferences():
-        if parm is None or parm.name() in BLOCKED_PARM_NAMES:
-            continue
-        node = parm.node()
-        if not parm.path().startswith(prefix) or node.isInsideLockedHDA():
-            continue
-        if node.type().name().split("::")[0] in BLOCKED_NODE_TYPES:
-            continue
-        _add(parm)
-    return results
+        entry = None
+        try:
+            if (parm is not None and parm.name() not in BLOCKED_PARM_NAMES
+                    and parm.path().startswith(prefix)
+                    and not parm.node().isInsideLockedHDA()
+                    and parm.node().type().name().split("::")[0] not in BLOCKED_NODE_TYPES):
+                entry = _entry(parm)
+        except hou.ObjectWasDeleted:
+            pass
+        yield entry
+
+
+def collect_nodes(root=None):
+    """Scan and check every file in one blocking call. The panel doesn't use this."""
+    entries = [e for e in scan_nodes(root) if e]
+    for e in entries:
+        if e["exists"] is None:
+            e["exists"] = path_exists(e["expanded"])
+    return entries
 
 
 def _make_entry(node, parm):
@@ -400,7 +514,12 @@ def _make_entry(node, parm):
 
     target = _as_node(expanded)
     is_node_ref = target is not None or expanded.lower().startswith("op:")
-    exists = target is not None if is_node_ref else path_exists(expanded)
+    if is_node_ref:
+        exists = target is not None
+    elif os.path.isabs(expanded):
+        exists = None  # checked later, away from the main thread
+    else:
+        exists = path_exists(expanded)
 
     node_type = node.type().name()
     is_output = not is_node_ref and (
@@ -429,7 +548,7 @@ def _make_entry(node, parm):
 
 
 def is_missing(entry):
-    return not entry["exists"] and not entry["is_output"]
+    return entry["exists"] is False and not entry["is_output"]
 
 
 # ---------------------------------------------------------------------------
@@ -747,6 +866,18 @@ class AXReferenceManagerWindow(QtWidgets.QWidget):
         self._sort_col = None
         self._sort_desc = False
         self._failures = []
+        self._scan = None         # running scan_nodes() generator
+        self._scan_found = []
+        self._scan_message = False
+        self._file_check = None   # running FileCheck
+        self._next_update = 0.0
+
+        self._scan_timer = QtCore.QTimer(self)
+        self._scan_timer.setInterval(0)
+        self._scan_timer.timeout.connect(self._scan_step)
+        self._check_timer = QtCore.QTimer(self)
+        self._check_timer.setInterval(50)
+        self._check_timer.timeout.connect(self._take_file_checks)
 
         self._sel_timer = QtCore.QTimer(self)
         self._sel_timer.setInterval(300)
@@ -1019,21 +1150,86 @@ class AXReferenceManagerWindow(QtWidgets.QWidget):
 
     # -- Scan and filter ----------------------------------------------------
     def refresh(self):
-        QtWidgets.QApplication.setOverrideCursor(QtCore.Qt.CursorShape.WaitCursor)
-        try:
-            self._entries = collect_nodes()
-        finally:
-            QtWidgets.QApplication.restoreOverrideCursor()
+        """Start a scan. The current list stays up until the new one is ready."""
+        self._scan = scan_nodes()
+        self._scan_found = []
+        self._scan_message = False
+        # Small scenes finish here, so the list doesn't flicker after an edit.
+        self._scan_step(0.05)
+        if self._scan is not None:
+            self._scan_timer.start()
+            self._update_action_bar()
+            if not self._entries:
+                self._empty_label.setText("Scanning scene…")
+
+    def _scan_step(self, budget=0.015):
+        """Scan for a few milliseconds, then hand control back to Houdini."""
+        end = time.perf_counter() + budget
+        for entry in self._scan:
+            if entry:
+                self._scan_found.append(entry)
+            if time.perf_counter() > end:
+                return
+        self._scan = None
+        self._scan_timer.stop()
+        self._finish_scan()
+
+    def _finish_scan(self):
+        # Show the last known state of each file until it is checked again.
+        known = {e["expanded"]: e["exists"] for e in self._entries}
+        self._entries, self._scan_found = self._scan_found, []
+        to_check = []
+        for e in self._entries:
+            if e["exists"] is None:
+                to_check.append(e["expanded"])
+                e["exists"] = known.get(e["expanded"])
+        if self._file_check:
+            self._file_check.cancel()
+        self._file_check = FileCheck(to_check) if to_check else None
+        self._next_update = 0.0
+        if self._file_check:
+            self._check_timer.start()
+
         self._last_hou_selection = {n.path() for n in hou.selectedNodes()}
         self._rebuild_type_list()
         self._apply_filter()
+        if self._scan_message:
+            self._scan_message = False
+            self._show_result(f"Scan finished. {_plural(len(self._entries))} in the scene.")
+
+    def _take_file_checks(self):
+        check = self._file_check
+        if check is None:
+            self._check_timer.stop()
+            return
+        # Redrawing takes longer with more rows, so redraw less often then.
+        start = time.perf_counter()
+        if start < self._next_update:
+            return
+        results = check.take()
+        if check.done:
+            self._file_check = None
+            self._check_timer.stop()
+        if not results:
+            return
+        for e in self._entries:
+            if e["expanded"] in results and not e["is_node_ref"]:
+                e["exists"] = results[e["expanded"]]
+        self._apply_filter()
+        now = time.perf_counter()
+        self._next_update = now + max(0.2, 5 * (now - start))
 
     def _on_refresh_clicked(self):
         self.refresh()
-        self._show_result(f"Scan finished. {_plural(len(self._entries))} in the scene.")
+        if self._scan is None:
+            self._show_result(f"Scan finished. {_plural(len(self._entries))} in the scene.")
+        else:
+            self._scan_message = True
 
     def closeEvent(self, event):
         self._sel_timer.stop()
+        if self._file_check:
+            self._file_check.cancel()
         super().closeEvent(event)
 
     def hideEvent(self, event):
@@ -1089,6 +1285,8 @@ class AXReferenceManagerWindow(QtWidgets.QWidget):
                 message = "No file references in this scene"
             elif solo and not solo_paths:
                 message = "Select a node in Houdini to use Solo"
+            elif mode != MODE_ALL and any(e["exists"] is None for e in rows):
+                message = "Checking files…"
             elif mode == MODE_MISSING and rows:
                 message = "No missing files"
             else:
@@ -1140,6 +1338,8 @@ class AXReferenceManagerWindow(QtWidgets.QWidget):
             for row, e in enumerate(self._filtered):
                 if e["is_output"]:
                     symbol, color, tip = "●", neutral, "Output file, written by this node"
+                elif e["exists"] is None:
+                    symbol, color, tip = "…", neutral, "Checking whether the file exists"
                 elif e["exists"]:
                     symbol, color, tip = "●", QtGui.QColor(OK_GREEN), "File found"
                 else:
@@ -1211,12 +1411,27 @@ class AXReferenceManagerWindow(QtWidgets.QWidget):
 
     def _update_action_bar(self):
         count = len(self._selected_entries())
-        self.selection_label.setText(f"{count} selected" if count else "")
+        scanning = self._scan is not None
+        checking = self._file_check.remaining if self._file_check else 0
+        self.selection_label.setText(", ".join(filter(None, (
+            f"{count} selected" if count else "",
+            "scanning scene…" if scanning else f"checking {_plural(checking, 'file')}…" if checking else "",
+        ))))
+        # During a scan the list may predate the last edit, so it can't be edited.
+        self.table.setEnabled(not scanning)
+        if scanning:
+            for btn in (self.btn_relink, self.btn_replace_sel, self.btn_replace_all,
+                        self.btn_more, self.btn_repath, self.btn_search):
+                btn.setEnabled(False)
+            return
         self.btn_relink.setEnabled(count > 0)
         self.btn_replace_sel.setEnabled(count > 0)
         self.btn_replace_all.setEnabled(bool(self._filtered))
         self.btn_more.setEnabled(bool(self._filtered))
-        has_targets = bool(self._targets())
+        # Without a selection these act on all missing files, so wait until
+        # every file has been checked.
+        has_targets = bool(self._targets()) and (
+            count > 0 or all(e["exists"] is not None for e in self._filtered))
         self.btn_repath.setEnabled(has_targets)
         self.btn_search.setEnabled(has_targets)
 
@@ -1536,7 +1751,9 @@ class RepathDialog(QtWidgets.QDialog):
         self.setWindowTitle("Repath Folder")
         self.resize(820, 420)
         self._entries = entries
-        self._rows = []  # (entry, new path or None, exists)
+        self._rows = []  # [entry, new path or None, exists or None while checking]
+        self._check = None
+        self._known = {}  # results so far, kept while the folders are edited
 
         lay = QtWidgets.QVBoxLayout(self)
         form = QtWidgets.QGridLayout()
@@ -1568,7 +1785,11 @@ class RepathDialog(QtWidgets.QDialog):
         buttons, self.apply_btn = _dialog_buttons(self)
         lay.addLayout(buttons)
 
-        # The preview checks the disk, so wait for a pause in typing.
+        self._check_timer = QtCore.QTimer(self)
+        self._check_timer.setInterval(100)
+        self._check_timer.timeout.connect(self._take_checks)
+        self.finished.connect(lambda *_: self._stop_check())
+        # Wait for a pause in typing before the preview checks the disk.
         self._timer = QtCore.QTimer(self)
         self._timer.setSingleShot(True)
         self._timer.setInterval(200)
@@ -1597,16 +1818,19 @@ class RepathDialog(QtWidgets.QDialog):
     def _update_preview(self):
         old = expand_keep_tokens(self.old_edit.text().strip())
         new = self.new_edit.text().strip()
+        self._stop_check()
         self._rows = []
+        self._full_paths = []
         for row, e in enumerate(self._entries):
             path = repath(e["expanded"], old, new)
-            exists = path is not None and path_exists(expand_keep_tokens(path))
-            self._rows.append((e, path, exists))
+            full = expand_keep_tokens(path) if path is not None else None
+            if full is not None and not os.path.isabs(full):
+                self._known[full] = False
+            self._full_paths.append(full)
+            self._rows.append([e, path, False if full is None else self._known.get(full)])
 
-            status = QtWidgets.QTableWidgetItem("" if path is None else "●" if exists else "✕")
-            status.setForeground(QtGui.QColor(OK_GREEN if exists else MISS_RED))
+            status = QtWidgets.QTableWidgetItem()
             status.setTextAlignment(QtCore.Qt.AlignmentFlag.AlignCenter)
-            status.setToolTip("" if path is None else "File found" if exists else "File not found")
             current = QtWidgets.QTableWidgetItem(e["expanded"])
             current.setToolTip(f"{e['key']}\n{e['expanded']}")
             if path is None:
@@ -1617,12 +1841,50 @@ class RepathDialog(QtWidgets.QDialog):
             target.setToolTip(path_text)
             for col, item in enumerate((status, current, target)):
                 self.table.setItem(row, col, item)
+            self._show_status(row)
+        to_check = [full for full in self._full_paths if full is not None and full not in self._known]
+        if to_check:
+            self._check = FileCheck(to_check)
+            self._check_timer.start()
         self._update_apply()
+
+    def _show_status(self, row):
+        _, path, exists = self._rows[row]
+        if path is None:
+            symbol, color, tip = "", MISS_RED, ""
+        elif exists is None:
+            symbol, color, tip = "…", "#858585", "Checking whether the file exists"
+        elif exists:
+            symbol, color, tip = "●", OK_GREEN, "File found"
+        else:
+            symbol, color, tip = "✕", MISS_RED, "File not found"
+        item = self.table.item(row, 0)
+        item.setText(symbol)
+        item.setForeground(QtGui.QColor(color))
+        item.setToolTip(tip)
+
+    def _take_checks(self):
+        results = self._check.take()
+        self._known.update(results)
+        for row, full in enumerate(self._full_paths):
+            if full in results:
+                self._rows[row][2] = results[full]
+                self._show_status(row)
+        if self._check.done:
+            self._stop_check()
+        self._update_apply()
+
+    def _stop_check(self):
+        self._check_timer.stop()
+        if self._check:
+            self._check.cancel()
+            self._check = None
 
     def _update_apply(self):
         count = len(self.changes())
-        self.apply_btn.setText(f"Apply to {_plural(count)}")
-        self.apply_btn.setEnabled(count > 0)
+        waiting = self._check is not None and self.only_existing_cb.isChecked()
+        self.apply_btn.setText("Checking files…" if waiting else f"Apply to {_plural(count)}")
+        self.apply_btn.setEnabled(count > 0 and not waiting)
 
     def changes(self):
         only_existing = self.only_existing_cb.isChecked()

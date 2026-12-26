@@ -5,6 +5,7 @@ Run with hython: hython -m unittest tests.test_ax_reference_manager
 import os
 import sys
 import tempfile
+import time
 import unittest
 
 import hou
@@ -61,6 +62,20 @@ class PathTests(SceneCase):
         for name in ("n.$F4.exr", "b.$F4.exr", "a.0008.exr"):
             self.assertFalse(rm.path_exists(f"{self.dir}/{name}"), name)
         self.assertTrue(rm.path_exists("default.bgeo"))
+
+    def test_file_check_matches_path_exists(self):
+        self.touch("a.0007.exr", "w.1002.exr", "n.beauty.exr", "br[1].0001.exr", "v.u1_v2.exr",
+                   "v2.0001.x3.exr", "neg.-5.exr", "plain.exr", "sub/s.0001.exr")
+        names = ["a.$F4.exr", "a.0007.exr", "A.0007.EXR", "a.0008.exr", "w.<UDIM>.exr", "n.$F4.exr",
+                 "br[1].$F4.exr", "v.<UVTILE>.exr", "v2.$F4.x3.exr", "v2.$F4.x4.exr", "v3.$F4.x3.exr",
+                 "neg.$F.exr", "plain.exr", "sub", "sub/s.$F4.exr", "sub/t.exr", "gone/a.$F4.exr", "gone/b.exr"]
+        paths = [f"{self.dir}/{n}" for n in names]
+        check, found, end = rm.FileCheck(paths + paths), {}, time.time() + 20
+        while not check.done and time.time() < end:
+            found.update(check.take())
+            time.sleep(0.01)
+        self.assertEqual(found, {p: rm.path_exists(p) for p in paths})
+        self.assertTrue(rm.FileCheck([]).done)
 
     def test_relative_and_repath(self):
         variables = [("JOB", "C:/proj/job"), ("HIP", "C:/proj")]
@@ -121,6 +136,16 @@ class ScanTests(SceneCase):
         for text, expected in (("tex*.exr", True), ("WOOD", True), ("wo?d", True),
                                ("geo_in*.exr", False), ("w?d", False)):
             self.assertEqual(bool(rm.wildcard_to_regex(text).search(blob)), expected, text)
+
+
+    def test_scan_survives_scene_changes(self):
+        nodes = [self.file_node(f"C:/no/{i}.exr", f"n{i}") for i in range(5)]
+        scan = rm.scan_nodes()
+        first = next(e for e in scan if e)
+        self.assertIsNone(first["exists"])
+        for node in nodes[1:]:
+            node.destroy()
+        self.assertEqual([e for e in scan if e], [])
 
 
 class EditTests(SceneCase):
