@@ -113,6 +113,7 @@ SIDE_END = "End key only"
 # Keep handles off the exact segment ends: x == 0 or 1 means infinite slope.
 _X_EPS = 0.005
 _FRAME_TOL = 1e-4
+_RESTORE_DELAY_MS = 100
 
 
 def _presets_path():
@@ -446,6 +447,67 @@ def _selected_segments():
         spans.update(zip(frames[:-1], frames[1:]))
         if spans:
             yield parm, sorted(spans), None
+
+
+def _save_selection():
+    """[(graph, {parm_path: [selected key frames]})] per Animation Editor."""
+    saved = []
+    for editor in _animation_editors():
+        try:
+            graph = editor.graph()
+            channels = {parm.path(): [k.frame() for k in keys]
+                        for parm, keys in graph.selectedKeyframes().items()
+                        if keys}
+        except hou.Error:
+            continue
+        if channels:
+            saved.append((graph, channels))
+    return saved
+
+
+def _restore_selection(saved):
+    """Reselect the keys _save_selection recorded, matching them by frame.
+
+    Adding or deleting keys drops the selection, so it's rebuilt from scratch.
+    A selected key that no longer exists passes its selection to the ends of
+    the segment it was in.
+    """
+    for graph, channels in saved:
+        try:
+            selection = []
+            for path, wanted in channels.items():
+                parm = hou.parm(path)
+                if parm is None:
+                    continue
+                frames = [k.frame() for k in parm.keyframes()]
+                generated = _generated_interior(parm)
+                ends = [i for i, f in enumerate(frames)
+                        if not any(_near(f, g) for g in generated)]
+                indices = set()
+                for frame in wanted:
+                    hits = [i for i, f in enumerate(frames) if _near(f, frame)]
+                    if not hits:
+                        hits = [i for i in ends if frames[i] < frame][-1:] \
+                            + [i for i in ends if frames[i] > frame][:1]
+                    indices.update(hits)
+                # Starts empty; selectValues takes key indices, not flags.
+                # (The flag accessors of graph.selection() entries read empty.)
+                sel = hou.ChannelGraphSelection(path, [0] * len(frames))
+                sel.selectValues(sorted(indices))
+                selection.append(sel)
+            graph.setSelection(selection)
+        except hou.Error:
+            continue
+
+
+def _restore_selection_later(saved):
+    """Restore after the editor has refreshed its channels.
+
+    That happens on a later UI update (about 15 ms in testing) and drops the
+    selection, so restoring straight away doesn't stick.
+    """
+    if saved:
+        QtCore.QTimer.singleShot(_RESTORE_DELAY_MS, lambda: _restore_selection(saved))
 
 
 # ---------------------------------------------------------------------------
@@ -797,6 +859,7 @@ def apply_easing(bez, side=SIDE_BOTH, multi=None):
                if single is not None]
     keys_done = 0
     errors = []
+    saved = _save_selection()
     if multi is not None:
         for parm, frame in singles:
             span = _single_key_span(parm, frame, multi[1])
@@ -806,6 +869,7 @@ def apply_easing(bez, side=SIDE_BOTH, multi=None):
                 spans.append((parm, [span]))
         with hou.undos.group("Flow Ease"):
             done, more = apply_multikey_to_segments(spans, multikey_points(*multi))
+        _restore_selection_later(saved)
         return done, 0, errors + more
     with hou.undos.group("Flow Ease"):
         done, errors = apply_easing_to_segments(spans, bez, side)
@@ -814,6 +878,7 @@ def apply_easing(bez, side=SIDE_BOTH, multi=None):
                 keys_done += apply_easing_to_key(parm, frame, bez, side)
             except hou.Error as e:
                 errors.append("%s: %s" % (parm.path(), e.instanceMessage()))
+    _restore_selection_later(saved)
     return done, keys_done, errors
 
 
