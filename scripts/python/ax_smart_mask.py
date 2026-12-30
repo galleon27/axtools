@@ -1,126 +1,124 @@
-"""Presets and helpers for the AX Smart Mask COP HDA.
+"""Effects and helpers for the AX Smart Mask COP HDA.
 
-`hou` is imported inside functions so the preset tables load without Houdini.
+`hou` is imported inside functions so the tables load without Houdini.
 """
 
-# Every parm a preset controls: (default, minimum, maximum).
+# Every slider an effect can use: (label, default, minimum, maximum).
 SPECS = {
-    # Sources
-    "w_edge": (0.0, 0.0, 1.0),
-    "w_cavity": (0.0, 0.0, 1.0),
-    "w_occ": (0.0, 0.0, 1.0),
-    "w_top": (0.0, 0.0, 1.0),
-    "w_bottom": (0.0, 0.0, 1.0),
-    "w_thin": (0.0, 0.0, 1.0),
-    "w_fill": (0.0, 0.0, 1.0),
-    "edge_range": (0.5, 0.01, 1.0),
-    "cavity_range": (0.5, 0.01, 1.0),
-    "occ_range": (0.5, 0.01, 1.0),
-    "gate_up": (0.0, 0.0, 1.0),
-    "gate_side": (0.0, 0.0, 1.0),
-    "edge_protect": (0.0, 0.0, 1.0),
-    # Breakup
-    "breakup": (0.0, 0.0, 1.0),
-    "breakup_scale": (1.0, 0.05, 10.0),
-    "chips": (0.0, 0.0, 1.0),
-    "chips_scale": (1.0, 0.05, 10.0),
-    "speckle": (0.0, 0.0, 1.0),
-    "speckle_scale": (1.0, 0.05, 10.0),
-    "streaks": (0.0, 0.0, 1.0),
-    "streak_scale": (1.0, 0.05, 10.0),
-    "streak_length": (8.0, 1.0, 32.0),
-    "scratches": (0.0, 0.0, 1.0),
-    "scratch_scale": (1.0, 0.05, 10.0),
-    # Output
-    "level": (0.5, 0.0, 1.0),
-    "softness": (0.4, 0.0, 1.0),
-    "opacity": (1.0, 0.0, 1.0),
-    "invert": (0, 0, 1),
+    # Shared by all effects
+    "level": ("Level", 0.5, 0.0, 1.0),
+    "contrast": ("Contrast", 0.5, 0.0, 1.0),
+    "scale": ("Scale", 1.0, 0.05, 10.0),
+    # Own sliders
+    "length": ("Length", 0.3, 0.0, 1.0),
+    "variation": ("Variation", 0.5, 0.0, 1.0),
+    "drip_width": ("Drip Width", 1.0, 0.1, 5.0),
+    "drips": ("Drips", 1.0, 0.0, 1.0),
+    "wobble": ("Wobble", 0.2, 0.0, 1.0),
+    "edge_width": ("Edge Width", 0.3, 0.0, 1.0),
+    "edge_amount": ("Edge Amount", 0.5, 0.0, 1.0),
+    "flake_size": ("Flake Size", 1.0, 0.1, 5.0),
+    "cracks": ("Cracks", 0.5, 0.0, 1.0),
+    "bubbles": ("Bubbles", 0.5, 0.0, 1.0),
+    "chip_size": ("Chip Size", 1.0, 0.1, 5.0),
+    "scratches": ("Scratches", 0.5, 0.0, 1.0),
+    "density": ("Density", 0.5, 0.0, 1.0),
+    "stroke_length": ("Stroke Length", 0.7, 0.05, 1.0),
+    "stroke_width": ("Stroke Width", 1.0, 0.1, 5.0),
+    "cavity_amount": ("Cavities", 0.7, 0.0, 1.0),
+    "edge_protect": ("Protect Edges", 0.8, 0.0, 1.0),
+    "up_amount": ("Facing Up", 1.0, 0.0, 1.0),
+    "occlusion": ("Occlusion", 0.5, 0.0, 1.0),
+    "height": ("Height", 0.35, 0.0, 1.0),
+    "splashes": ("Splashes", 0.4, 0.0, 1.0),
+    "clump_size": ("Clump Size", 1.0, 0.1, 5.0),
+    "speckle": ("Speckle", 0.3, 0.0, 1.0),
 }
+SHARED = ("level", "contrast", "scale")
+DEFAULTS = {name: spec[1] for name, spec in SPECS.items()}
 
-DEFAULTS = {name: spec[0] for name, spec in SPECS.items()}
+DEFAULT_PRESET = "leaks"
 
-CUSTOM = "custom"
-DEFAULT_PRESET = "edge_wear_light"
-
+# token: (label, own sliders in display order, values that differ from DEFAULTS).
+# The order is the kernel's effect index: only append.
 PRESETS = {
-    "edge_wear_light": ("Edge Wear Light", dict(
-        w_edge=1, edge_range=0.5, breakup=0.35, level=0.6, softness=0.2)),
-    "edge_wear_heavy": ("Edge Wear Heavy", dict(
-        w_edge=1, edge_range=0.2, breakup=0.5, chips=0.3, level=0.35, softness=0.2)),
-    "edges_scratched": ("Scratched Edges", dict(
-        w_edge=1, edge_range=0.3, scratches=0.8, breakup=0.2, level=0.3, softness=0.2)),
-    "edges_rust": ("Edge Rust", dict(
-        w_edge=1, edge_range=0.25, breakup=0.7, speckle=0.4, level=0.3)),
-    "edges_dusty": ("Dusty Edges", dict(
-        w_edge=1, edge_range=0.3, speckle=0.6, level=0.25, softness=0.5)),
-    "edges_soft": ("Soft Edge Highlight", dict(
-        w_edge=1, edge_range=0.6, level=0.4, softness=0.8)),
-    "paint_chipped": ("Chipped Paint", dict(
-        w_edge=1, w_fill=0.3, chips=0.8, breakup=0.4, level=0.35, softness=0.05)),
-    "paint_peeling": ("Peeling Paint", dict(
-        w_fill=0.6, w_edge=0.6, w_thin=0.3, breakup=0.8, breakup_scale=2,
-        level=0.4, softness=0.04)),
-    "cavity_dirt": ("Cavity Dirt", dict(
-        w_cavity=1, w_occ=0.5, breakup=0.4, level=0.35)),
-    "cavity_rust": ("Cavity Rust", dict(
-        w_cavity=1, w_occ=0.4, breakup=0.6, speckle=0.5, level=0.3, softness=0.25)),
-    "cavity_dust": ("Cavity Dust", dict(
-        w_cavity=0.8, w_occ=0.8, gate_up=0.6, speckle=0.3, level=0.3, softness=0.6)),
-    "occlusion_dirt": ("Occlusion Dirt", dict(
-        w_occ=1, breakup=0.3, level=0.35, softness=0.5)),
-    "grime_heavy": ("Heavy Grime", dict(
-        w_occ=1, w_cavity=0.8, w_fill=0.3, breakup=0.6, speckle=0.3, level=0.3)),
-    "dust_top": ("Top Dust", dict(
-        w_top=1, breakup=0.3, speckle=0.3, level=0.35, softness=0.6)),
-    "snow_top": ("Snow", dict(
-        w_top=1, w_cavity=0.3, breakup=0.25, level=0.5, softness=0.08)),
-    "moss": ("Moss", dict(
-        w_top=0.8, w_cavity=0.6, w_occ=0.5, breakup=0.7, chips=0.3,
-        level=0.4, softness=0.15)),
-    "ground_dirt": ("Ground Dirt", dict(
-        w_bottom=1, w_occ=0.3, breakup=0.5, level=0.35)),
-    "mud_splash": ("Mud Splashes", dict(
-        w_bottom=1, speckle=0.7, speckle_scale=0.5, breakup=0.4,
-        level=0.25, softness=0.1)),
-    "sun_fade": ("Sun Fade", dict(
-        w_top=1, breakup=0.2, breakup_scale=0.5, level=0.4, softness=0.9)),
-    "leaks": ("Leaks and Drips", dict(
-        w_fill=0.5, w_cavity=0.6, streaks=0.9, gate_side=0.8, level=0.25)),
-    "rust_patches": ("Rust Patches", dict(
-        w_fill=0.7, w_occ=0.5, breakup=0.8, breakup_scale=1.5, speckle=0.3,
-        level=0.35, softness=0.1)),
-    "scratches_fine": ("Fine Scratches", dict(
-        w_fill=1, scratches=1, scratch_scale=2, level=0.5, softness=0.2)),
-    "scratches_heavy": ("Heavy Scratches", dict(
-        w_fill=1, scratches=1, scratch_scale=0.7, breakup=0.3,
-        level=0.35, softness=0.15)),
-    "grunge": ("General Grunge", dict(
-        w_fill=1, breakup=0.7, speckle=0.3, level=0.4, softness=0.5)),
+    "leaks": ("Leaks",
+              ("length", "variation", "drip_width", "wobble", "edge_width", "occlusion"), dict(
+        level=0.48, contrast=0.35, length=0.55, variation=0.75, wobble=0.25,
+        edge_width=0.35, occlusion=0.7)),
+    "dripping_rust": ("Dripping Rust",
+                      ("length", "variation", "drip_width", "drips", "wobble",
+                       "edge_width", "occlusion", "up_amount"), dict(
+        level=0.46, contrast=0.66, length=0.52, variation=0.68, drip_width=0.8,
+        drips=0.88, wobble=0.32, edge_width=0.45, occlusion=0.85, up_amount=0.6)),
+    "paint_peeling": ("Peeling Paint",
+                      ("flake_size", "edge_amount", "edge_width", "cracks", "bubbles"), dict(
+        level=0.38, contrast=0.92, edge_amount=0.75, edge_width=0.4,
+        cracks=0.75, bubbles=0.45)),
+    "paint_wear": ("Paint Wear", ("edge_width", "variation", "occlusion", "flake_size"), dict(
+        level=0.5, contrast=0.85, edge_width=0.4, variation=0.7, occlusion=0.75)),
+    "metal_edge_wear": ("Metal Edge Wear",
+                        ("edge_width", "variation", "scratches", "occlusion"), dict(
+        level=0.48, contrast=0.68, edge_width=0.4, variation=0.65,
+        scratches=0.6, occlusion=0.8)),
+    "edge_damage": ("Edge Damage", ("edge_width", "variation", "chip_size"), dict(
+        level=0.62, contrast=0.9, edge_width=0.55, variation=0.9, chip_size=1.1)),
+    "scratches": ("Scratches",
+                  ("density", "stroke_length", "stroke_width", "edge_amount"), dict(
+        level=0.62, contrast=0.6, density=0.72, stroke_length=0.82,
+        stroke_width=1.15, edge_amount=0.0)),
+    "dirt": ("Dirt", ("cavity_amount", "variation", "edge_protect", "up_amount"), dict(
+        level=0.55, contrast=0.4, cavity_amount=0.75, variation=0.7,
+        edge_protect=0.75, up_amount=0.3)),
+    "dust": ("Dust", ("up_amount", "occlusion", "variation"), dict(
+        level=0.48, contrast=0.25, up_amount=0.9, occlusion=0.6, variation=0.55)),
+    "ground_dirt": ("Ground Dirt", ("height", "variation", "splashes", "occlusion"), dict(
+        level=0.52, contrast=0.5, height=0.35, variation=0.8,
+        splashes=0.55, occlusion=0.65)),
+    "moss": ("Moss", ("up_amount", "occlusion", "clump_size"), dict(
+        level=0.48, contrast=0.78, up_amount=0.85, occlusion=0.7, clump_size=1.0)),
+    "grunge": ("Grunge", ("variation", "speckle"), dict(
+        level=0.5, contrast=0.45, variation=0.8, speckle=0.35)),
+    "cavity_rust": ("Cavity Rust", ("cavity_amount", "occlusion", "up_amount", "variation"), dict(
+        level=0.56, contrast=0.62, cavity_amount=0.85, occlusion=0.88,
+        up_amount=0.5, variation=0.65)),
+    "edges_strong": ("Edges Strong", ("edge_width", "variation", "occlusion"), dict(
+        level=0.54, contrast=0.82, edge_width=0.48, variation=0.55, occlusion=0.85)),
+    "oil_leaks": ("Oil Leaks",
+                  ("length", "variation", "drip_width", "wobble", "edge_width", "occlusion"), dict(
+        level=0.44, contrast=0.55, length=0.65, variation=0.8, drip_width=0.65,
+        wobble=0.18, edge_width=0.25, occlusion=0.9)),
+    "dust_occlusion": ("Dust Occlusion",
+                       ("occlusion", "up_amount", "edge_protect", "variation"), dict(
+        level=0.52, contrast=0.32, occlusion=0.9, up_amount=0.5,
+        edge_protect=0.85, variation=0.55)),
+    "edge_rust": ("Edge Rust", ("edge_width", "variation", "occlusion"), dict(
+        level=0.52, contrast=0.65, edge_width=0.55, variation=0.7, occlusion=0.4)),
+    "snow_accumulation": ("Snow / Sand",
+                          ("up_amount", "occlusion", "variation", "clump_size"), dict(
+        level=0.5, contrast=0.72, up_amount=0.95, occlusion=0.55,
+        variation=0.5, clump_size=1.35)),
 }
 
-POSITION_INPUT = 3  # also the position layer's slot in the cable unpack
+POSITION_INPUT = 3
+BAKE_INPUT = 6
+MESH_INPUT = 7
 
 
-def preset_menu(node):
-    """Flat token/label list for the Operation menu."""
-    items = [CUSTOM, "Custom"]
-    for token, (label, _) in PRESETS.items():
-        items += [token, label]
-    return items
+def visible_sliders(token):
+    """Shared and own sliders of an effect, in display order."""
+    return SHARED + PRESETS[token][1]
 
 
 def apply_preset(node):
-    """Write the selected preset into the node's parms. Custom changes nothing."""
+    """Set every effect slider to the selected effect's values. Seed is kept."""
     import hou
 
     operation = node.parm("operation")
-    if operation is None:
-        return
-    preset = PRESETS.get(operation.evalAsString())
+    preset = PRESETS.get(operation.evalAsString()) if operation is not None else None
     if preset is None:
         return
-    values = dict(DEFAULTS, **preset[1])
+    values = dict(DEFAULTS, **preset[2])
     with hou.undos.group("AX Smart Mask: apply preset"):
         for name, value in values.items():
             parm = node.parm(name)
@@ -133,12 +131,15 @@ def _read_position(node):
     import hou
     import numpy
 
-    # The position input if wired, otherwise the layer in the bake cable.
-    if any(c.inputIndex() == POSITION_INPUT for c in node.inputConnections()):
-        layer = node.node("inputs").layer(POSITION_INPUT)
+    # Same priority as the kernel: separate wire, mesh, bake cable.
+    wired = {c.inputIndex() for c in node.inputConnections()}
+    if POSITION_INPUT in wired:
+        source, output = node.node("inputs"), POSITION_INPUT
+    elif MESH_INPUT in wired:
+        source, output = node.node("mesh_position"), 0
     else:
-        unpack = node.node("unpack_bake")
-        layer = unpack.layer(POSITION_INPUT) if unpack is not None else None
+        source, output = node.node("unpack_bake"), POSITION_INPUT
+    layer = source.layer(output) if source is not None else None
     if layer is None or layer.channelCount() < 3:
         return None
     dtypes = {
@@ -159,7 +160,7 @@ def fit_position(node):
 
     points = _read_position(node)
     if points is None:
-        raise hou.NodeError("Wire a float position map into the position input first.")
+        raise hou.NodeError("Wire a mesh, a position map or a bake cable first.")
     points = points[numpy.any(points != 0, axis=1) & numpy.isfinite(points).all(axis=1)]
     if not len(points):
         raise hou.NodeError("The position map is empty.")
@@ -176,3 +177,18 @@ def fit_position(node):
             parm = node.parm(name)
             if parm is not None:
                 parm.set(float(value))
+
+
+def input_changed(kwargs):
+    """Refit when a wire that can carry the position is connected."""
+    import hou
+
+    node = kwargs["node"]
+    index = kwargs.get("input_index")
+    if index not in (POSITION_INPUT, BAKE_INPUT, MESH_INPUT) or index not in {
+            c.inputIndex() for c in node.inputConnections()}:
+        return
+    try:
+        fit_position(node)
+    except hou.Error:
+        pass  # nothing to fit yet: the button reports why
