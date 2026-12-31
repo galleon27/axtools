@@ -74,6 +74,12 @@ static inline float3 ax_blend_mode(float3 base, float3 blend, int mode)
         float lb = ax_luma(b);
         float lc = max(ax_luma(cand), 1e-4f);
         return clamp(cand * (lb / lc), 0.0f, 1.0f);
+    } else if (mode == 5) {
+        // Screen
+        return 1.0f - (1.0f - b) * (1.0f - f);
+    } else if (mode == 6) {
+        // Linear Dodge (Add)
+        return clamp(b + f, 0.0f, 1.0f);
     }
     return f;
 }
@@ -253,7 +259,8 @@ typedef struct {
 static inline AxStrokeField ax_stroke_plane(float2 p, float base_angle,
                                             float aspect, float scale_rand,
                                             float rot_rand, float amount,
-                                            int mode, float hardness, uint seed)
+                                            int mode, float hardness,
+                                            float relief_var, uint seed)
 {
     AxStrokeField best;
     best.alpha = 0.0f;
@@ -302,12 +309,17 @@ static inline AxStrokeField ax_stroke_plane(float2 p, float base_angle,
                 AxStrokeEval ev = ax_eval_brush_shape(q, r2, mode, hardness);
                 if (ev.alpha <= 1e-4f) continue;
 
+                // Per-stroke paint thickness variation (uncorrelated with rotation/color).
+                float r_thick = ax_hash23(c, lseed + 262139u).x;
+                float thick = mix(1.0f, mix(0.20f, 1.85f, r_thick), clamp(relief_var, 0.0f, 1.0f));
+                float sh = clamp(0.5f + (ev.height - 0.5f) * thick, 0.0f, 1.0f);
+
                 // Deterministic painter's-order layering per cell & stratum.
                 float prio = (float)layer + r1.z * 0.99f;
                 float w = ev.alpha;
                 if (prio > best_prio) {
                     // Topmost stroke paints over lower strata.
-                    accum_h = mix(accum_h, ev.height, w);
+                    accum_h = mix(accum_h, sh, w);
                     accum_pool = max(accum_pool * (1.0f - 0.5f * w), ev.edge_pool);
                     accum_a = max(accum_a, w);
                     if (w > 0.30f || best_prio < 0.0f) {
@@ -319,7 +331,7 @@ static inline AxStrokeField ax_stroke_plane(float2 p, float base_angle,
                     // Lower stroke peeks through where top stroke is transparent.
                     float under = (1.0f - accum_a) * w;
                     if (under > 1e-4f) {
-                        accum_h = mix(accum_h, ev.height, under);
+                        accum_h = mix(accum_h, sh, under);
                         accum_pool = max(accum_pool, ev.edge_pool * under);
                         accum_a = clamp(accum_a + under, 0.0f, 1.0f);
                     }
@@ -346,6 +358,101 @@ static inline float3 ax_rnm_blend(float3 n_base, float3 n_detail)
     float3 r = t * (dot(t, u) / denom) - u;
     float len = length(r);
     return len > 1e-5f ? r / len : (float3)(0.0f, 0.0f, 1.0f);
+}
+
+// Normal blending mode selector: 0 = RNM, 1 = Combine (Whiteout), 2 = Replace.
+static inline float3 ax_normal_blend(float3 n_base, float3 n_detail, int mode)
+{
+    if (mode == 2) {
+        float l = length(n_detail);
+        return l > 1e-5f ? n_detail / l : (float3)(0.0f, 0.0f, 1.0f);
+    }
+    if (mode == 1) {
+        float3 r = (float3)(n_base.x + n_detail.x, n_base.y + n_detail.y, n_base.z * n_detail.z);
+        float l = length(r);
+        return l > 1e-5f ? r / l : (float3)(0.0f, 0.0f, 1.0f);
+    }
+    return ax_rnm_blend(n_base, n_detail);
+}
+
+// --- 3D Procedural Grunge Patterns (Colorize) --------------------------------
+
+// Seamless 3D grunge evaluator in [0, 1] for Colorize Grunge Variation.
+// pattern:
+//   0 = Soft Clouds (FBM)
+//   1 = Painterly Blots (Worley + FBM breakup)
+//   2 = Dry Splatter / Speckle
+//   3 = Canvas Weave / Crosshatch
+//   4 = Vertical Wash / Streaks
+//   5 = Fine Scratches
+static inline float ax_eval_grunge(float3 pos, float3 N, float3 up,
+                                   int pattern, float tiling, float scale,
+                                   uint seed)
+{
+    float freq = max(tiling, 0.05f) * 2.5f / max(scale, 0.05f);
+    float3 off = (float3)(
+        (float)(ax_pcg(seed + 17u) & 1023u) * 0.031f,
+        (float)(ax_pcg(seed + 59u) & 1023u) * 0.031f,
+        (float)(ax_pcg(seed + 101u) & 1023u) * 0.031f
+    );
+    float3 p = pos * freq + off;
+
+    if (pattern == 0) {
+        // Soft Clouds: multi-octave FBM
+        float n = ax_fbm3_s(p, 5);
+        return smoothstep(0.18f, 0.82f, n);
+    } else if (pattern == 1) {
+        // Painterly Blots: Worley cells warped by low-freq FBM
+        float3 warp = (float3)(
+            mtlx_fractal3d_1(1.0f, 3, 2.0f, 0.5f, p * 0.65f, (int3)(0)),
+            mtlx_fractal3d_1(1.0f, 3, 2.0f, 0.5f, p * 0.65f + (float3)(7.3f), (int3)(0)),
+            mtlx_fractal3d_1(1.0f, 3, 2.0f, 0.5f, p * 0.65f + (float3)(13.1f), (int3)(0))
+        );
+        float c = clamp(mtlx_worleynoise3d_1(p * 0.85f + warp * 0.45f, 1.0f, (int3)(0)), 0.0f, 1.0f);
+        return 1.0f - smoothstep(0.22f, 0.72f, c);
+    } else if (pattern == 2) {
+        // Dry Splatter / Speckle: two-scale cellular dots gated by macro FBM
+        float macro = ax_fbm3_s(p * 0.55f, 3);
+        float c1 = clamp(mtlx_worleynoise3d_1(p * 2.4f, 1.0f, (int3)(0)), 0.0f, 1.0f);
+        float c2 = clamp(mtlx_worleynoise3d_1(p * 5.2f + (float3)(19.7f), 1.0f, (int3)(0)), 0.0f, 1.0f);
+        float d1 = 1.0f - smoothstep(0.18f, 0.36f, c1);
+        float d2 = 1.0f - smoothstep(0.14f, 0.30f, c2);
+        return clamp(max(d1, d2 * 0.85f) * smoothstep(0.25f, 0.75f, macro), 0.0f, 1.0f);
+    } else if (pattern == 3) {
+        // Canvas Weave / Crosshatch: triplanar woven linen threads + organic breakup
+        float3 w = fabs(N);
+        w = w * w;
+        w /= max(w.x + w.y + w.z, 1e-5f);
+        float3 q = p * 5.5f;
+        float wx = 0.5f + 0.5f * sin(q.y * AX_TAU) * sin(q.z * AX_TAU);
+        float wy = 0.5f + 0.5f * sin(q.x * AX_TAU) * sin(q.z * AX_TAU);
+        float wz = 0.5f + 0.5f * sin(q.x * AX_TAU) * sin(q.y * AX_TAU);
+        float weave = wx * w.x + wy * w.y + wz * w.z;
+        float breakup = ax_fbm3_s(p * 0.8f, 3);
+        return clamp(weave * mix(0.45f, 1.0f, breakup), 0.0f, 1.0f);
+    } else if (pattern == 4) {
+        // Vertical Wash / Streaks: compressed along world up
+        float3 q = p - up * dot(p, up) * 0.78f;
+        float n = mtlx_fractal3d_1(1.0f, 4, 2.0f, 0.55f, q * 1.4f, (int3)(0));
+        return smoothstep(-0.15f, 0.45f, n);
+    } else {
+        // Fine Scratches: multi-angle sharp noise ridges projected on dominant axis
+        float3 a = fabs(N);
+        float3 f = a.z >= a.x && a.z >= a.y ? p
+            : (a.y >= a.x ? (float3)(p.x, p.z, p.y) : (float3)(p.z, p.y, p.x));
+        float m = 0.0f;
+        for (int i = 0; i < 3; ++i) {
+            float ang = 0.40f + 1.05f * (float)i;
+            float along = f.x * cos(ang) + f.y * sin(ang);
+            float across = f.y * cos(ang) - f.x * sin(ang);
+            float3 q = (float3)(along * 0.35f, across * 4.5f, f.z * 1.8f + 9.3f * (float)i);
+            float ridge = 1.0f - fabs(mtlx_fractal3d_1(1.0f, 1, 2.0f, 0.5f, q, (int3)(0)));
+            float line = smoothstep(0.86f, 0.97f, ridge);
+            float gate = mtlx_fractal3d_1(1.0f, 1, 2.0f, 0.5f, p * 1.3f + (float3)(4.7f * (float)i), (int3)(0));
+            m = max(m, line * smoothstep(-0.1f, 0.35f, gate));
+        }
+        return clamp(m, 0.0f, 1.0f);
+    }
 }
 
 #endif
