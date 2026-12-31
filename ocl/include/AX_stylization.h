@@ -254,6 +254,16 @@ typedef struct {
     float2 offset;  // vector from sample p to winning stroke center in plane units
 } AxStrokeField;
 
+// Cells to search each way so the longest possible stroke is never cut off.
+// Stroke centers stay 0.15 cells inside their cell; 1.15 is the stamp cutoff.
+static inline int ax_stroke_reach(float aspect, float scale_rand)
+{
+    float a = sqrt(max(aspect, 0.2f));
+    float sc = 0.88f * mix(1.0f, 1.25f, clamp(scale_rand, 0.0f, 1.0f));
+    float rx = max(sc * a, 0.15f), ry = max(sc / a, 0.15f);
+    return clamp((int)ceil(1.15f * sqrt(rx * rx + ry * ry) - 0.15f), 1, 6);
+}
+
 // Evaluates two staggered overlapping stroke strata in a 2D plane so strokes
 // cover organically with no visible cell boundaries.
 static inline AxStrokeField ax_stroke_plane(float2 p, float base_angle,
@@ -273,6 +283,7 @@ static inline AxStrokeField ax_stroke_plane(float2 p, float base_angle,
     float accum_a = 0.0f;
     float accum_h = 0.5f;
     float accum_pool = 0.0f;
+    int reach = ax_stroke_reach(aspect, scale_rand);
 
     // Two overlapping strata offset by half a cell + slight rotation break grid feel.
     for (int layer = 0; layer < 2; ++layer) {
@@ -280,8 +291,8 @@ static inline AxStrokeField ax_stroke_plane(float2 p, float base_angle,
         int2 cell = convert_int2(floor(lp));
         uint lseed = seed + (uint)layer * 7919u;
 
-        for (int dy = -1; dy <= 1; ++dy) {
-            for (int dx = -1; dx <= 1; ++dx) {
+        for (int dy = -reach; dy <= reach; ++dy) {
+            for (int dx = -reach; dx <= reach; ++dx) {
                 int2 c = cell + (int2)(dx, dy);
                 float3 r1 = ax_hash23(c, lseed);
                 float3 r2 = ax_hash23(c, lseed + 131071u);

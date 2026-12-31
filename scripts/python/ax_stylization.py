@@ -347,7 +347,7 @@ def _read_position(node):
 
 
 def fit_position(node):
-    """Set height_min, height_max and obj_size from the position map or mesh."""
+    """Set height_min, height_max, obj_size and obj_center from the position map or mesh."""
     import hou
     import numpy
 
@@ -370,3 +370,4 @@ def fit_position(node):
             ("obj_size", (high - low).max()),
         ):
             _set_parm(node, name, float(value))
+        _set_parm(node, "obj_center", tuple(float(v) for v in (low + high) * 0.5))
