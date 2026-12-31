@@ -625,6 +625,259 @@ class StylizationTest(unittest.TestCase):
         node.setInput(0, small)
         self.assertEqual(node.layer(0).bufferResolution(), small.layer(0).bufferResolution())
 
+    # --- Regressions: stroke direction, UV independence, mesh borders, gradient center
+
+    def make_map(self, kind, expr):
+        """A map COP evaluating an OpenCL expression of the 0-1 coordinate `u`."""
+        node = self.net.copyItems([self.maps[0]])[0]
+        self.addCleanup(node.destroy)
+        node.parm("kernelcode").set(
+            "#bind layer src? val=0\n#bind layer !&dst %s\n@KERNEL {\n"
+            "float2 u = (convert_float2(@ixy) + 0.5f) / convert_float2(@res);\n"
+            "@dst.set(%s); }\n" % (kind, expr)
+        )
+        node.parm("output1_type").set(kind)
+        return node
+
+    def read_inner(self, node, name, out_index=0):
+        """Output of a node inside the HDA as a (rows, columns, channels) array."""
+        inner = node.node(name)
+        layer = inner.layer(out_index)
+        self.assertEqual(inner.errors(), ())
+        width, height = layer.bufferResolution()
+        data = numpy.frombuffer(layer.allBufferElements(), dtype=numpy.float32)
+        return data.reshape(height, width, -1).copy()
+
+    def test_follow_surface_matches_on_opposite_faces(self):
+        position = self.make_map("float3", "(float3)(u.x, u.y, 0.0001f)")
+        for follow in (0.25, 0.75, 1.0):
+            heights = []
+            for sign in ("1.0f", "-1.0f"):
+                node = self.make(wired=False)
+                node.setInput(5, self.make_map("float3", "(float3)(0.0f, 0.0f, %s)" % sign))
+                node.setInput(6, position)
+                node.parm("strokes_follow_surface").set(follow)
+                heights.append(self.read_inner(node, "brush_strokes", 1))
+            self.assertGreater(float(heights[0].std()), 0.01)
+            self.assertLess(float(numpy.abs(heights[0] - heights[1]).mean()), 1e-3,
+                            f"follow={follow}")
+
+    def test_strokes_do_not_depend_on_uv_rotation(self):
+        # The same colored plane, unwrapped twice with the UVs turned 90 degrees.
+        color = "(float3)(0.5f + 0.4f * sin(40.0f * (%s)))"
+        layouts = (
+            ("(float3)(u.x, u.y, 0.0001f)", color % "u.x + 0.5f * u.y"),
+            ("(float3)(1.0f - u.y, u.x, 0.0001f)", color % "1.0f - u.y + 0.5f * u.x"),
+        )
+        normal = self.make_map("float3", "(float3)(0.0f, 0.0f, 1.0f)")
+        heights = []
+        for position, basecolor in layouts:
+            node = self.make(wired=False)
+            node.setInput(0, self.make_map("float3", basecolor))
+            node.setInput(5, normal)
+            node.setInput(6, self.make_map("float3", position))
+            node.parm("strokes_follow_surface").set(0.75)
+            heights.append(self.read_inner(node, "brush_strokes", 1)[..., 0])
+        realigned = heights[1].T[:, ::-1]
+        self.assertGreater(float(heights[0].std()), 0.01)
+        self.assertLess(float(numpy.abs(heights[0] - realigned).mean()), 2e-3)
+
+    def test_mesh_only_excludes_texels_off_the_islands(self):
+        node = self.make(wired=False, with_mesh=True)
+        on_mesh = self.read_inner(node, "mesh_mask")[..., 0] > 0.5
+        self.assertTrue(on_mesh.any() and not on_mesh.all())
+        inside = self.read_inner(node, "prep", 5)[..., 3]
+        numpy.testing.assert_array_equal(inside > 0.5, on_mesh)
+        self.assertEqual(float(self.read_inner(node, "brush_strokes", 3)[..., 0][~on_mesh].max()), 0.0)
+        # Without a mesh or position map the whole image is still surface.
+        flat = self.make(wired=False)
+        self.assertTrue((self.read_inner(flat, "prep", 5)[..., 3] > 0.5).all())
+
+    def test_tilted_gradient_is_centered_on_the_model(self):
+        def gradient(node):
+            node.parm("display_helper").set("gradient")
+            node.parm("grad_rot_h").set(90.0)
+            node.parm("grad_rot_v").set(90.0)
+            return self.read_inner(node, "color_light_edge", 2)[..., 0]
+
+        moved = self.make(wired=False)
+        moved.setInput(6, self.make_map("float3", "(float3)(u.x + 5.0f, u.y, 3.0f)"))
+        moved.parm("fit_position").pressButton()
+        for value, expected in zip(moved.parmTuple("obj_center").eval(), (5.5, 0.5, 3.0)):
+            self.assertAlmostEqual(value, expected, delta=0.02)
+        for ramp in (gradient(moved), gradient(self.make(wired=False))):
+            columns = ramp.mean(axis=0)
+            self.assertLess(float(columns[0]), 0.02)
+            self.assertAlmostEqual(float(columns[len(columns) // 2]), 0.5, delta=0.02)
+            self.assertGreater(float(columns[-1]), 0.98)
+
+    def test_color_only_strokes_vary_in_both_directions(self):
+        for up_axis in ("y", "z"):
+            node = self.make(wired=False)
+            node.setInput(0, self.make_map("float3", "(float3)(0.5f, 0.4f, 0.3f)"))
+            node.parm("up_axis").set(up_axis)
+            height = self.read_inner(node, "brush_strokes", 1)[..., 0]
+            along_v = float(numpy.abs(numpy.diff(height, axis=0)).mean())
+            along_u = float(numpy.abs(numpy.diff(height, axis=1)).mean())
+            self.assertGreater(along_v, 0.25 * along_u, f"up_axis={up_axis}")
+            self.assertGreater(along_u, 0.25 * along_v, f"up_axis={up_axis}")
+
+    def assert_varies_both_ways(self, image, message):
+        along_v = float(numpy.abs(numpy.diff(image, axis=0)).mean())
+        along_u = float(numpy.abs(numpy.diff(image, axis=1)).mean())
+        self.assertGreater(along_v, 0.2 * along_u, message)
+        self.assertGreater(along_u, 0.2 * along_v, message)
+
+    def test_position_only_strokes_vary_in_both_directions(self):
+        for label, expr in (("facing Z", "(float3)(u.x, u.y, 0.0001f)"),
+                            ("facing X", "(float3)(0.0001f, u.y, 1.0f - u.x)"),
+                            ("facing Y", "(float3)(u.x, 0.0001f, 1.0f - u.y)")):
+            node = self.make(wired=False)
+            node.setInput(6, self.make_map("float3", expr))
+            self.assert_varies_both_ways(self.read_inner(node, "brush_strokes", 1)[..., 0], label)
+
+    def test_normal_only_strokes_and_weave_vary_in_both_directions(self):
+        for normal in ("1.0f, 0.0f, 0.0f", "0.0f, 1.0f, 0.0f"):
+            node = self.make(wired=False)
+            node.setInput(5, self.make_map("float3", "(float3)(%s)" % normal))
+            self.assert_varies_both_ways(self.read_inner(node, "brush_strokes", 1)[..., 0], normal)
+            node.parm("grunge_variation").set("weave")
+            node.parm("display_helper").set("grunge")
+            self.assert_varies_both_ways(
+                self.read_inner(node, "color_light_edge", 2)[..., 0], "weave " + normal)
+
+    def test_normal_derived_from_position(self):
+        # Two abutting islands: a wavy wall facing Z and a flat wall facing X.
+        node = self.make(wired=False)
+        node.setInput(6, self.make_map(
+            "float3", "u.x < 0.5f ? (float3)(u.x, u.y, 2.0f + 0.1f * sin(12.0f * u.x)) "
+                      ": (float3)(7.0f, u.y, 3.0f - u.x)"))
+        found = self.read_inner(node, "resolve_normal")
+        size = found.shape[1]
+        u = (numpy.arange(size) + 0.5) / size
+        slope = 1.2 * numpy.cos(12.0 * u)
+        wavy = numpy.stack([-slope, 0 * u, 1 + 0 * u], -1)
+        wavy /= numpy.linalg.norm(wavy, axis=-1, keepdims=True)
+        expected = numpy.where((u < 0.5)[:, None], wavy, (1.0, 0.0, 0.0))
+        self.assertGreater(float((found * expected[None]).sum(-1).min()), 0.999)
+
+    def test_wired_normal_is_not_replaced(self):
+        node = self.make()
+        numpy.testing.assert_array_equal(self.read_inner(node, "resolve_normal"),
+                                         self.read_inner(node, "prep", 4))
+
+    def test_long_strokes_are_not_cut_at_cell_borders(self):
+        node = self.make(wired=False)
+        for name, value in (("strokes_size", 6.0), ("strokes_scale", 1.0), ("strokes_rotation", 0.0),
+                            ("strokes_rot_rand", 0.0), ("projection_hardness", 0.0),
+                            ("strokes_follow_surface", 0.0), ("brush_strokes", 1.0)):
+            node.parm(name).set(value)
+        height = self.read_inner(node, "brush_strokes", 1)[..., 0]
+        jumps = numpy.abs(numpy.diff(height, axis=1)).mean(axis=0)
+        # Six stroke cells across the image, in two strata offset by 0.47 cells.
+        x = (numpy.arange(height.shape[1]) + 0.5) / height.shape[1] * 6.0
+        border = numpy.zeros(len(jumps), bool)
+        for offset in (0.0, 0.47):
+            cells = numpy.floor(x + offset)
+            border |= cells[1:] != cells[:-1]
+        self.assertLess(float(jumps[border].mean()), 1.6 * float(jumps[~border].mean()))
+
+    def test_non_metals_stay_non_metal(self):
+        node = self.make(wired=False)
+        node.parm("metallic_variation").set(1.0)
+        self.assertEqual(float(self.read_layer(node, 4).max()), 0.0)
+        node.setInput(st.METALNESS_INPUT, self.make_map("float", "0.5f"))
+        self.assertGreater(float(self.read_layer(node, 4).std()), 0.005)
+
+    def test_one_color_gradient_starts_at_the_bottom(self):
+        node = self.make(wired=False)
+        node.setInput(0, self.make_map("float3", "(float3)(1.0f)"))
+        self.zero_all_modules(node)
+        node.parm("gradient").set(1.0)
+        node.parm("grad_mode").set("one_color")
+        node.parm("grad_low_blend").set("mix")
+        node.parm("grad_low_opacity").set(1.0)
+        node.parmTuple("grad_low_col").set((0.0, 0.0, 0.0))
+        rows = self.read_inner(node, "color_light_edge")[..., 0].mean(axis=1)
+        self.assertLess(float(rows[0]), 0.02)
+        self.assertGreater(float(rows[-1]), 0.98)
+
+    def test_smoothing_keeps_normals_across_rotated_uv_seam(self):
+        # Right island's UVs, and world +X as seen in that island's own frame.
+        self.check_seam_normals("0.75 - 0.35 * @P.y, 0.325 + 0.35 * @P.x", (0.0, 0.6, 0.8))
+
+    def test_smoothing_keeps_normals_across_half_turn_uv_seam(self):
+        self.check_seam_normals("0.925 - 0.35 * @P.x, 0.5 - 0.35 * @P.y", (-0.6, 0.0, 0.8))
+
+    def check_seam_normals(self, right_uv, right_normal):
+        # Two quads sharing an edge, with the right one's UVs turned.
+        grid = self.geo.createNode("grid")
+        self.addCleanup(grid.destroy)
+        grid.parm("orient").set("xy")
+        grid.parmTuple("size").set((2.0, 1.0))
+        grid.parm("rows").set(2)
+        grid.parm("cols").set(3)
+        unwrap = self.geo.createNode("attribwrangle")
+        self.addCleanup(unwrap.destroy)
+        unwrap.setInput(0, grid)
+        unwrap.parm("class").set("vertex")
+        unwrap.parm("snippet").set(
+            "v@uv = @primnum == 0 ? set(0.1 + 0.35 * (@P.x + 1), 0.5 + 0.35 * @P.y, 0)"
+            " : set(%s, 0);" % right_uv)
+        source = self.net.createNode("sopimport")
+        self.addCleanup(source.destroy)
+        source.parm("usesoppath").set(1)
+        source.parm("soppath").set(unwrap.path())
+        # One constant lean toward world +X, written in each island's own frame.
+        node = self.make(wired=False)
+        node.setInput(0, self.make_map("float3", "(float3)(0.5f)"))
+        node.setInput(2, self.make_map(
+            "float3", "(u.x < 0.5f ? (float3)(0.6f, 0.0f, 0.8f) : (float3)(%s)) * 0.5f + 0.5f"
+            % ", ".join("%.1ff" % v for v in right_normal)))
+        node.setInput(st.MESH_INPUT, source)
+        self.zero_all_modules(node)
+        for name, value in (("smoothness", 1.0), ("smooth_normal", 1.0), ("smooth_radius", 12.0)):
+            node.parm(name).set(value)
+        found = self.read_inner(node, "smoothness", 2)
+        on_mesh = self.read_inner(node, "mesh_mask")[..., 0] > 0.5
+        left = numpy.zeros_like(on_mesh)
+        left[:, :on_mesh.shape[1] // 2] = True
+        self.assertTrue((on_mesh & left).any() and (on_mesh & ~left).any())
+        expected = numpy.where(left[..., None], (0.6, 0.0, 0.8), right_normal)
+        match = (found * expected).sum(-1)
+        # Past an island corner there is no surface to sample, so allow a small
+        # error within 3 pixels of one. Everywhere else, seam included, must match.
+        corner = numpy.zeros_like(on_mesh)
+        for side in (on_mesh & left, on_mesh & ~left):
+            rows, cols = numpy.nonzero(side)
+            for row in (rows.min(), rows.max()):
+                for col in (cols.min(), cols.max()):
+                    corner[max(row - 3, 0):row + 4, max(col - 3, 0):col + 4] = True
+        self.assertGreater(float(match[on_mesh & ~corner].min()), 0.999)
+        self.assertGreater(float(match[on_mesh].min()), 0.98)
+
+    def test_unused_parms_are_disabled(self):
+        node = self.make(wired=False)
+        for name, value, target, disabled in (
+            ("stroke_color_custom", 0, "stroke_colorr", True),
+            ("stroke_color_custom", 1, "stroke_colorr", False),
+            ("grad_mode", "three_stops", "grad_low_opacity", True),
+            ("grad_mode", "three_stops", "grad_mid_pos", False),
+            ("grad_mode", "one_color", "grad_low_opacity", False),
+            ("grad_mode", "one_color", "grad_high_colr", True),
+            ("grad_mode", "two_colors", "grad_high_blend", False),
+            ("grad_rot_v", 0.0, "grad_rot_h", True),
+            ("grad_rot_v", 30.0, "grad_rot_h", False),
+            ("ec_mode", "cavities", "edge_intensity", True),
+            ("ec_mode", "both", "edge_intensity", False),
+            ("ec_mode", "edges", "cavity_spread", True),
+            ("lighting_blend_mode", "overlay", "shadow_colorr", True),
+            ("lighting_blend_mode", "lit", "shadow_colorr", False),
+        ):
+            node.parm(name).set(value)
+            node.updateParmStates()
+            self.assertEqual(node.parm(target).isDisabled(), disabled, f"{name}={value}: {target}")
+
 
 if __name__ == "__main__":
     unittest.main()
