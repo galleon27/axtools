@@ -2,6 +2,7 @@
 import os
 import sys
 import unittest
+from unittest import mock
 
 import hou
 import numpy
@@ -310,9 +311,19 @@ class StylizationTest(unittest.TestCase):
         self.assertAlmostEqual(node.parm("height_min").eval(), 0.0, delta=0.02)
         self.assertAlmostEqual(node.parm("height_max").eval(), 1.0, delta=0.02)
         self.assertAlmostEqual(node.parm("obj_size").eval(), 1.0, delta=0.02)
-        node.setInput(st.POSITION_INPUT, None)
-        with self.assertRaises(hou.NodeError):
-            st.fit_position(node)
+
+    def test_fit_position_without_source_warns(self):
+        empty = self.make_map("float3", "(float3)(0.0f)")
+        names = ("height_min", "height_max", "obj_size", "obj_centerx")
+        for source, expected in ((None, "Wire a float position map"), (empty, "is empty")):
+            node = self.make()
+            node.setInput(st.POSITION_INPUT, source)
+            before = [node.parm(name).eval() for name in names]
+            with mock.patch.object(st, "_show_warning") as warning:
+                node.parm("fit_position").pressButton()  # must not raise
+                self.assertFalse(st.fit_position(node))
+            self.assertIn(expected, warning.call_args[0][0])
+            self.assertEqual([node.parm(name).eval() for name in names], before)
 
     def test_smoothness_affects_bake_only_output(self):
         pack = self.net.createNode("cablepack", "test_smooth_bake")
@@ -1106,6 +1117,42 @@ class StylizationTest(unittest.TestCase):
         node.parm("display_helper").set("strokes")
         painted = self.read_layer(node, 0)[:, 0] > 0.9
         self.assertAlmostEqual(float(value[painted].mean()), 0.5, delta=0.03)
+
+    def test_grunge_pattern_scale_works_over_its_whole_range(self):
+        node = self.make_flat_strokes()
+        node.parm("brush_strokes").set(0.0)
+        node.parm("colorize").set(1.0)
+        node.parm("grunge_variation").set("strokes")
+        node.parm("grunge_tiling").set(4.0)
+        node.parm("display_helper").set("grunge")
+        detail = {}
+        for scale in (0.1, 0.2, 2.0, 4.0, 8.0):
+            node.parm("grunge_scale").set(scale)
+            mask = self.read_layer(node, 0)[:, 0].reshape(256, 256)
+            self.assertLess(float(mask.mean()), 0.9)
+            detail[scale] = float(numpy.abs(numpy.diff(mask, axis=1)).mean())
+        # Tiny stamps get sparser; stamps past the old limit keep growing, so detail drops.
+        self.assertLess(detail[0.1], 0.8 * detail[0.2])
+        self.assertLess(detail[4.0], 0.8 * detail[2.0])
+        self.assertLess(detail[8.0], 0.8 * detail[4.0])
+
+    def test_custom_input_without_stamp_warns(self):
+        node = self.make()
+        single = node.parm("single_stroke_select")
+
+        def state():
+            self.read_layer(node, 0)
+            node.updateParmStates()
+            return any("No stamp wired" in w for w in node.warnings()), single.isDisabled()
+
+        node.parm("strokes_mode").set("custom")
+        self.assertEqual(state(), (True, False))
+        node.setInput(st.STAMP_INPUT, self.maps[1])
+        self.assertEqual(state(), (False, True))
+        node.setInput(st.STAMP_INPUT, None)
+        self.assertEqual(state(), (True, False))
+        node.parm("strokes_mode").set("multiple")
+        self.assertEqual(state(), (False, True))
 
     def test_unused_parms_are_disabled(self):
         node = self.make(wired=False)

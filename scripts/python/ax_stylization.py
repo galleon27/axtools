@@ -960,19 +960,36 @@ def _read_position(node):
     return data.reshape(-1, layer.channelCount())[:, :3]
 
 
+def _show_warning(message):
+    """Show a warning dialog, or print the message when there is no UI."""
+    import hou
+
+    if hou.isUIAvailable():
+        hou.ui.displayMessage(
+            message, severity=hou.severityType.Warning, title="AX Stylization"
+        )
+    else:
+        print(f"AX Stylization warning: {message}")
+
+
 def fit_position(node):
-    """Set height_min, height_max, obj_size and obj_center from the position map or mesh."""
+    """Set height_min, height_max, obj_size and obj_center from the position map or mesh.
+
+    Returns False, with a warning and no parm changes, when there is nothing to fit to.
+    """
     import hou
     import numpy
 
     points = _read_position(node)
     if points is None:
-        raise hou.NodeError(
-            "Wire a float position map, bake cable, or mesh geometry first."
+        _show_warning(
+            "Nothing to fit to. Wire a float position map, bake cable, or mesh first."
         )
+        return False
     points = points[numpy.any(points != 0, axis=1) & numpy.isfinite(points).all(axis=1)]
     if not len(points):
-        raise hou.NodeError("The position map is empty.")
+        _show_warning("Nothing to fit to. The position map is empty.")
+        return False
     low = points.min(axis=0)
     high = points.max(axis=0)
     up_axis = node.parm("up_axis")
@@ -985,6 +1002,9 @@ def fit_position(node):
         ):
             _set_parm(node, name, float(value))
         _set_parm(node, "obj_center", tuple(float(v) for v in (low + high) * 0.5))
+    return True
+
+
 def _hsv_to_rgb(h, s, v):
     """Convert HSV in [0, 1] to an RGB 3-tuple."""
     import colorsys
