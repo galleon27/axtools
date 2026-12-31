@@ -6,9 +6,9 @@
 # Every parm a preset controls:
 #   scalar: (default, minimum, maximum)
 #   vector: ((v0, v1, ...), minimum, maximum)
-# Scene/calibration parms (`seed`, `Mesh Maps`, `normal_y_flip`, `height_scale`,
-# `display_helper`) are kept outside SPECS so switching presets never overwrites
-# model calibration or toggles debug helper previews.
+# Scene/calibration parms (`brush_source`, `seed`, `Mesh Maps`, `normal_y_flip`,
+# `height_scale`, `display_helper`) are kept outside SPECS so switching presets
+# never overwrites model calibration, brush source, or debug helper previews.
 SPECS = {
     # Master & module weights (Substance Painter order)
     "stylization": (1.0, 0.0, 1.0),
@@ -893,12 +893,16 @@ HEIGHT_INPUT = 12       # `height` material height input port on AX_stylization
 BAKE_POSITION_SLOT = 3  # `position` slot on unpack_bake (curv, occ, wnrm, pos)
 
 
-def _get_parm(node, name):
-    """Return parm or parmTuple for `name`, or None if missing."""
+def _eval_parm(node, name, default=None):
+    """Evaluate scalar `name` on `node`, returning `default` if missing."""
     parm = node.parm(name)
-    if parm is not None:
-        return parm
-    return node.parmTuple(name)
+    return parm.eval() if parm is not None else default
+
+
+def _eval_parm_string(node, name, default=None):
+    """Evaluate string/menu token `name` on `node`, returning `default` if missing."""
+    parm = node.parm(name)
+    return parm.evalAsString() if parm is not None else default
 
 
 def _set_parm(node, name, value):
@@ -925,30 +929,33 @@ def apply_preset(node):
     """Write the selected preset into the node's parms. Custom changes nothing."""
     import hou
 
-    operation = node.parm("operation")
-    if operation is None:
+    token = _eval_parm_string(node, "operation")
+    if token is None:
         return
-    preset = PRESETS.get(operation.evalAsString())
+    preset = PRESETS.get(token)
     if preset is None:
         return
     values = dict(DEFAULTS, **preset[1])
     with hou.undos.group("AX Stylization: apply preset"):
         for name, value in values.items():
             _set_parm(node, name, value)
+    node.updateParmStates()
 
 
 def _read_position(node):
-    """Position source as an (n, 3) float array, or None if unavailable."""
+    """Valid surface positions as an (n, 3) float32 array, or None if unavailable."""
     import hou
     import numpy
 
     wired = {c.inputIndex() for c in node.inputConnections()}
     layer = None
+    used_mesh = False
     if POSITION_INPUT in wired:
         layer = node.node("inputs").layer(POSITION_INPUT)
     elif MESH_INPUT in wired:
         mp = node.node("mesh_position")
         layer = mp.layer(0) if mp is not None else None
+        used_mesh = True
     else:
         unpack = node.node("unpack_bake")
         layer = unpack.layer(BAKE_POSITION_SLOT) if unpack is not None else None
@@ -962,8 +969,27 @@ def _read_position(node):
     dtype = dtypes.get(layer.storageType())
     if dtype is None:
         return None
-    data = numpy.frombuffer(layer.allBufferElements(), dtype=dtype)
-    return data.reshape(-1, layer.channelCount())[:, :3]
+    pts = (
+        numpy.frombuffer(layer.allBufferElements(), dtype=dtype)
+        .astype(numpy.float32)
+        .reshape(-1, layer.channelCount())[:, :3]
+    )
+
+    valid = None
+    if used_mesh:
+        unpack_adj = node.node("unpack_adjacency")
+        mask_layer = unpack_adj.layer(0) if unpack_adj is not None else None
+        if mask_layer is not None and mask_layer.channelCount() >= 1:
+            m_dtype = dtypes.get(mask_layer.storageType())
+            if m_dtype is not None:
+                mask = numpy.frombuffer(
+                    mask_layer.allBufferElements(), dtype=m_dtype
+                ).reshape(-1, mask_layer.channelCount())[:, 0]
+                if len(mask) == len(pts):
+                    valid = (mask > 0.5) & numpy.isfinite(pts).all(axis=1)
+    if valid is None:
+        valid = numpy.any(pts != 0, axis=1) & numpy.isfinite(pts).all(axis=1)
+    return pts[valid]
 
 
 def _show_warning(message):
@@ -984,7 +1010,6 @@ def fit_position(node):
     Returns False, with a warning and no parm changes, when there is nothing to fit to.
     """
     import hou
-    import numpy
 
     points = _read_position(node)
     if points is None:
@@ -992,14 +1017,12 @@ def fit_position(node):
             "Nothing to fit to. Wire a float position map, bake cable, or mesh first."
         )
         return False
-    points = points[numpy.any(points != 0, axis=1) & numpy.isfinite(points).all(axis=1)]
     if not len(points):
         _show_warning("Nothing to fit to. The position map is empty.")
         return False
     low = points.min(axis=0)
     high = points.max(axis=0)
-    up_axis = node.parm("up_axis")
-    axis = 2 if up_axis is not None and up_axis.eval() == 1 else 1
+    axis = 2 if _eval_parm(node, "up_axis", 0) == 1 else 1
     with hou.undos.group("AX Stylization: fit to position map"):
         for name, value in (
             ("height_min", low[axis]),
