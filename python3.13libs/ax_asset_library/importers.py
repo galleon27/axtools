@@ -1,4 +1,4 @@
-"""Create nodes for library assets in the current SOP, OBJ or LOP network.
+"""Create nodes for library assets in the current SOP, OBJ, LOP or Copernicus network.
 
 Every created node carries user data (ax_asset_id, ax_asset_version, ax_asset_root) so the
 panel can find library assets in the scene later. Materials built for a SOP import go into a
@@ -34,22 +34,24 @@ TYPE_KEYS = {"hdri": ["hdri"], "image": ["image"]}
 # Variant set and prim path holding a model's variations (Megascans plants).
 VARIATION_SET = "variation"
 
-CONTEXT_LABELS = {"sop": "SOP", "obj": "OBJ", "lop": "LOP", "vop": "material network",
-                  None: "/mat"}
+CONTEXT_LABELS = {"sop": "SOP", "obj": "OBJ", "lop": "LOP", "cop": "Copernicus",
+                  "vop": "material network", None: "/mat"}
 # Node types whose child network holds materials. /mat itself has type "mat".
 MATERIAL_CONTAINERS = ("matnet", "mat", "materiallibrary")
 # Where each asset type can be imported; ctx None = any other context (materials go to /mat).
 ALLOWED_CONTEXTS = {
-    "geometry": ("sop", "obj", "lop"),
-    "hdri": ("obj", "lop"),
-    "material": ("sop", "obj", "lop", "vop", None),
-    "image": ("vop",),
+    "geometry": ("sop", "obj", "lop", "cop"),
+    "hdri": ("obj", "lop", "cop"),
+    "material": ("sop", "obj", "lop", "cop", "vop", None),
+    "image": ("vop", "cop"),
 }
 TYPE_WHERE = {
-    "geometry": "a SOP, OBJ or LOP network",
-    "hdri": "an OBJ network (Environment Light) or a LOP network (Dome Light)",
+    "geometry": "a SOP, OBJ, LOP or Copernicus network",
+    "hdri": "an OBJ network (Environment Light), a LOP network (Dome Light) or a "
+            "Copernicus network (File)",
     "material": "any network",
-    "image": "a material network (texture node), or use Copy path",
+    "image": "a material network (texture node) or a Copernicus network (File), "
+             "or use Copy path",
 }
 IMAGE_NODES = {"karma": ("mtlximage", "file"),
                "octane": ("NT_TEX_IMAGE", "A_FILENAME"),
@@ -92,7 +94,8 @@ def material_container(network):
 
 
 def context_of(network):
-    """"sop", "obj", "lop", "vop" (in a material network) or None (any other context)."""
+    """"sop", "obj", "lop", "cop" (Copernicus), "vop" (in a material network) or None
+    (any other context)."""
     if material_container(network) is not None:
         return "vop"
     cat = network.childTypeCategory()
@@ -102,6 +105,8 @@ def context_of(network):
         return "obj"
     if cat == hou.lopNodeTypeCategory():
         return "lop"
+    if cat == hou.copNodeTypeCategory():
+        return "cop"
     return None
 
 
@@ -155,6 +160,8 @@ def renderer_of(network):
 
 def needs_renderer(records, network):
     """True when images in `records` need a renderer the network doesn't imply."""
+    if context_of(network) == "cop":     # File COPs are renderer independent
+        return False
     return renderer_of(network) is None and any(r.type == "image" for r in records)
 
 
@@ -695,6 +702,9 @@ def _import_geometry(rec, network, ctx, pos, anchor, settings, version, opts):
             _tag_node(loader, rec, settings, version)
         return geo
 
+    if ctx == "cop":
+        return _sop_geometry_cop(rec, network, pos, settings, version, sets)
+
     # LOP: Reference LOP; Houdini's USD plugins read bgeo and abc files as layers too.
     # Bundled materials are left unused here: they import into SOP and OBJ networks.
     prim = "/assets/" + schema.sanitize_name(rec.name)
@@ -736,6 +746,27 @@ def _import_geometry(rec, network, ctx, pos, anchor, settings, version, opts):
         _tag_node(lib, rec, settings, version)
         return lib
     return last
+
+
+def _sop_geometry_cop(rec, network, pos, settings, version, sets):
+    """SOP Geometry COP (a SOP Import with its own SOP network) holding the loader."""
+    cop = network.createNode("sopimport", unique_name(network, rec.name))
+    cop.parm("usesoppath").set(0)
+    for child in cop.children():
+        child.destroy()
+    if len(sets) > 1:
+        last = _variations_sop(cop, rec, sets, settings, version, hou.Vector2(0, 0))
+    else:
+        path, value = file_for(rec, settings, version, sets[0][1])
+        loader = _sop_loader(cop, rec, path, value)
+        _tag_node(loader, rec, settings, version)
+        last = _sop_scale(cop, loader, rec)
+    last.setDisplayFlag(True)
+    last.setRenderFlag(True)
+    cop.layoutChildren()
+    cop.setPosition(pos)
+    _tag_node(cop, rec, settings, version)
+    return cop
 
 
 # --- materials ----------------------------------------------------------------------------
@@ -798,10 +829,28 @@ def _reference_usd_material(rec, network, pos, anchor, settings, version):
 
 
 # --- HDRIs / images ---------------------------------------------------------------------
-def _import_hdri(rec, network, ctx, pos, anchor, settings, version, opts):
+def _file_cop(rec, network, pos, settings, version, opts):
+    """File COP for an image or HDRI, with its outputs set up by Add AOVs from File."""
     _path, value = file_for(rec, settings, version)
+    node = network.createNode("file", unique_name(network, rec.name))
+    if _set_first(node, ("filename",), value) is None:
+        raise AssetImportError("File COP has no filename parameter.")
+    button = node.parm("addaovs")
+    if button is None:
+        opts["warnings"].append("%s: File COP has no Add AOVs button." % rec.name)
+    else:
+        button.pressButton()
+    node.setPosition(pos)
+    _tag_node(node, rec, settings, version)
+    return node
+
+
+def _import_hdri(rec, network, ctx, pos, anchor, settings, version, opts):
     if ctx not in ALLOWED_CONTEXTS["hdri"]:
         raise AssetImportError("HDRIs import into %s." % TYPE_WHERE["hdri"])
+    if ctx == "cop":
+        return _file_cop(rec, network, pos, settings, version, opts)
+    _path, value = file_for(rec, settings, version)
     if ctx == "obj":
         light = network.createNode("envlight", unique_name(network, rec.name))
         if _set_first(light, ("env_map",), value) is None:
@@ -817,6 +866,8 @@ def _import_hdri(rec, network, ctx, pos, anchor, settings, version, opts):
 
 
 def _import_image(rec, network, ctx, pos, anchor, settings, version, opts):
+    if ctx == "cop":
+        return _file_cop(rec, network, pos, settings, version, opts)
     if ctx != "vop":
         raise AssetImportError("images import into %s." % TYPE_WHERE["image"])
     renderer = renderer_of(network) or opts.get("renderer")

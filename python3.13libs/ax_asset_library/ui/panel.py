@@ -922,7 +922,7 @@ class AssetLibraryPanel(QtWidgets.QWidget):
 
         lod = resolution = None
         asked = False   # the import options dialog already picked the renderer
-        if ctx in ("sop", "obj", "lop") and network is not None:
+        if ctx in ("sop", "obj", "lop", "cop") and network is not None:
             lods, resolutions = set(), set()
             atlas = False
             for rec in recs:
@@ -938,13 +938,18 @@ class AssetLibraryPanel(QtWidgets.QWidget):
                     resolutions.update(variants.resolution_sets(rec.files_for(rec.current)))
             linked = any(rec.type == "geometry" and variants.linked_material(rec, self.records)
                          for rec in recs)
+            if ctx == "cop":    # loads geometry only: just the LOD can need asking
+                linked = atlas = False
+                if not any(r.type == "material" for r in recs):
+                    resolutions = set()
             # Cargo models bring several materials, built in SOP/OBJ for the picked renderer.
             linked = linked or (ctx in ("sop", "obj") and any(
                 importers.cargo_materials(rec, self.records)[0] for rec in recs))
             if linked or len(lods) > 1 or atlas:
                 picked = dialogs.import_options(
                     self, sorted(lods), _resolution_order(resolutions),
-                    materials.available_renderers(), self.settings, atlas=atlas,
+                    [] if ctx == "cop" and not any(r.type == "material" for r in recs)
+                    else materials.available_renderers(), self.settings, atlas=atlas,
                     as_geometry=as_geometry, allow_no_material=True)
                 if picked is None:
                     return []
@@ -1042,7 +1047,9 @@ class AssetLibraryPanel(QtWidgets.QWidget):
             ctx = None
             try:
                 _e, network, ctx = importers.current_target()
-                label = "Import into %s" % importers.CONTEXT_LABELS.get(ctx, "this network")
+                # Materials dropped on Copernicus still go to /mat.
+                shown = None if ctx == "cop" and any(r.type == "material" for r in recs) else ctx
+                label = "Import into %s" % importers.CONTEXT_LABELS.get(shown, "this network")
                 # Don't offer a place the selection can't go (e.g. geometry from /out).
                 if not any(ctx in importers.ALLOWED_CONTEXTS.get(r.type, ()) for r in recs):
                     label = "Import (not possible in %s)" % network.path()
