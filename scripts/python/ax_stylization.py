@@ -22,6 +22,12 @@ SPECS = {
     "strokes_mode": (0, 0, 2),                 # 0=multiple, 1=single, 2=custom
     "multiple_strokes_select": (4, 0, 7),      # 0..7: waves..knife (4=strokes)
     "single_stroke_select": (7, 0, 24),        # 0..24: stain..straight_waves (7=oil)
+    "brush_hardness": (0.5, 0.0, 1.0),
+    "brush_bristle_detail": (0.65, 0.0, 1.0),
+    "brush_roughness_edge": (0.5, 0.0, 1.0),
+    "brush_padding": (0.08, 0.0, 0.35),
+    "brush_flip_x": (0, 0, 1),
+    "brush_flip_y": (0, 0, 1),
     "strokes_amount": (0.75, 0.0, 1.0),
     "strokes_scale": (1.5, 0.1, 10.0),
     "strokes_non_uniform": (1, 0, 1),
@@ -1056,6 +1062,12 @@ def randomized_values(rng=None, has_stamp=False):
         strokes_mode=s_mode,
         multiple_strokes_select=r.randint(0, 7),
         single_stroke_select=r.randint(0, 24),
+        brush_hardness=round(r.uniform(0.25, 0.85), 2),
+        brush_bristle_detail=round(r.uniform(0.30, 1.0), 2),
+        brush_roughness_edge=round(r.uniform(0.20, 0.85), 2),
+        brush_padding=round(r.uniform(0.04, 0.14), 2),
+        brush_flip_x=r.randint(0, 1),
+        brush_flip_y=r.randint(0, 1),
         strokes_amount=round(r.uniform(0.50, 1.0), 2),
         strokes_scale=round(r.uniform(0.55, 2.8), 2),
         strokes_non_uniform=non_unif,

@@ -110,7 +110,7 @@ class StylizationTest(unittest.TestCase):
         self.assertIsNotNone(layer)
         data = numpy.frombuffer(layer.allBufferElements(), dtype=numpy.float32)
         self.assertTrue(numpy.isfinite(data).all())
-        if out_index == 3:
+        if out_index == 4:
             limit = max(abs(node.parm("height_scale").eval()), 0.0) * 0.5 + 1e-5
             self.assertGreaterEqual(float(data.min()), -limit)
             self.assertLessEqual(float(data.max()), limit)
@@ -121,9 +121,9 @@ class StylizationTest(unittest.TestCase):
 
     def cook_all(self, node):
         col = self.read_layer(node, 0)
-        rgh = self.read_layer(node, 1)
-        nrm = self.read_layer(node, 2)
-        hgt = self.read_layer(node, 3)
+        rgh = self.read_layer(node, 2)
+        nrm = self.read_layer(node, 3)
+        hgt = self.read_layer(node, 4)
         self.assertEqual(col.shape[1], 3)
         self.assertEqual(rgh.shape[1], 1)
         self.assertEqual(nrm.shape[1], 3)
@@ -157,7 +157,13 @@ class StylizationTest(unittest.TestCase):
                 col, rgh, nrm, hgt = self.cook_all(node)
                 self.assertGreater(float(col.std()), 0.01)
                 self.assertGreater(float(numpy.abs(col - base_col).mean()), 0.01)
-                self.assertGreater(float(rgh.std()), 0.005)
+                uniform_rgh = (
+                    node.parm("stroke_rgh_custom").eval() == 1
+                    and node.parm("roughness_variation").eval() == 0.0
+                    and node.parm("edges_cavities").eval() == 0.0
+                )
+                if not uniform_rgh:
+                    self.assertGreater(float(rgh.std()), 0.005)
                 self.assertGreater(float(nrm.std()), 0.005)
 
     def test_master_stylization_zero_is_identity(self):
@@ -370,16 +376,16 @@ class StylizationTest(unittest.TestCase):
     def test_height_scale_controls_height_output(self):
         node = self.make()
         self.assertAlmostEqual(node.parm("height_scale").eval(), 0.01)
-        h_default = self.read_layer(node, 3)
+        h_default = self.read_layer(node, 4)
         self.assertGreater(float(h_default.std()), 1e-4)
         self.assertLessEqual(float(numpy.abs(h_default).max()), 0.005 + 1e-5)
 
         node.parm("height_scale").set(0.05)
-        h_scaled = self.read_layer(node, 3)
+        h_scaled = self.read_layer(node, 4)
         numpy.testing.assert_allclose(h_scaled, h_default * 5.0, atol=1e-5)
 
         node.parm("height_scale").set(0.0)
-        h_zero = self.read_layer(node, 3)
+        h_zero = self.read_layer(node, 4)
         numpy.testing.assert_allclose(h_zero, 0.0, atol=1e-6)
 
         # Switching presets preserves height_scale
@@ -414,24 +420,30 @@ class StylizationTest(unittest.TestCase):
                     for i in range(1, cu.parm("fields").eval() + 1)
                 ]
                 self.assertEqual(
-                    fields, ["basecolor", "roughness", "normal", "height", "metalness", "ao"]
+                    fields,
+                    [
+                        "basecolor", "metalness", "roughness", "normal", "height", "ao",
+                        "strokes_mask", "strokes_ws", "strokes_pos",
+                        "grunge_mask", "gradient_mask", "baked_lighting",
+                        "edges_mask", "cavities_mask",
+                    ],
                 )
 
     def test_metalness_input_and_output(self):
         node = self.make()
-        met_default = self.read_layer(node, 4)
+        met_default = self.read_layer(node, 1)
         self.assertEqual(met_default.shape[1], 1)
 
         # Wire a varying metalness map into input 10
         node.setInput(st.METALNESS_INPUT, self.maps[1])
-        met_wired = self.read_layer(node, 4)
+        met_wired = self.read_layer(node, 1)
         self.assertGreater(float(met_wired.std()), 0.01)
 
         # Custom brush metallic override shifts output toward target
         node.parm("stroke_met_custom").set(1)
         node.parm("stroke_metallic").set(0.95)
         node.parm("affect_metallic").set(1.0)
-        met_custom = self.read_layer(node, 4)
+        met_custom = self.read_layer(node, 1)
         self.assertGreater(float(met_custom.mean()), float(met_wired.mean()) + 0.05)
 
     def test_custom_brush_stamp_input(self):
@@ -461,12 +473,12 @@ class StylizationTest(unittest.TestCase):
         node.parm("brush_strokes").set(0.9)
         node.parm("strokes_mode").set("custom")
         # Without stamp wired, falls back gracefully without errors
-        h_fallback = self.read_layer(node, 3)
+        h_fallback = self.read_layer(node, 4)
         self.assertGreater(float(h_fallback.std()), 1e-4)
 
         # With stamp wired, uses the custom stamp
         node.setInput(st.STAMP_INPUT, stamp)
-        h_stamp = self.read_layer(node, 3)
+        h_stamp = self.read_layer(node, 4)
         self.assertGreater(float(h_stamp.std()), 1e-4)
         self.assertFalse(numpy.allclose(h_fallback, h_stamp, atol=1e-5))
 
@@ -496,9 +508,9 @@ class StylizationTest(unittest.TestCase):
 
         # Weighted Average and Alpha Blend both cook and differ from Replace
         node.parm("stroke_nrm_blend").set("weighted")
-        nrm_w = self.read_layer(node, 2)
+        nrm_w = self.read_layer(node, 3)
         node.parm("stroke_nrm_blend").set("alpha_blend")
-        nrm_a = self.read_layer(node, 2)
+        nrm_a = self.read_layer(node, 3)
         self.assertFalse(numpy.allclose(nrm_w, nrm1, atol=1e-4))
         self.assertFalse(numpy.allclose(nrm_a, nrm1, atol=1e-4))
 
@@ -669,12 +681,12 @@ class StylizationTest(unittest.TestCase):
         ao_sm = self.read_layer(node, 5)
         self.assertGreater(float(numpy.abs(ao_sm - ao0).mean()), 0.002)
 
-        # Height input (index 12) flows into height output (index 3)
+        # Height input (index 12) flows into height output (index 4)
         self.zero_all_modules(node)
-        h_unwired = self.read_layer(node, 3)
+        h_unwired = self.read_layer(node, 4)
         numpy.testing.assert_allclose(h_unwired, 0.0, atol=1e-5)
         node.setInput(st.HEIGHT_INPUT, self.maps[1])
-        h_wired = self.read_layer(node, 3)
+        h_wired = self.read_layer(node, 4)
         self.assertGreater(float(h_wired.std()), 1e-4)
 
     def test_planar_faceting_impasto_and_substance_lighting(self):
@@ -689,11 +701,11 @@ class StylizationTest(unittest.TestCase):
         node.parm("brush_strokes").set(1.0)
         node.parm("stroke_relief").set(1.0)
         node.parm("impasto_strength").set(0.0)
-        n_flat = self.read_layer(node, 2)
+        n_flat = self.read_layer(node, 3)
         self.assertLess(float(n_flat.std(axis=0).max()), 0.01)
 
         node.parm("impasto_strength").set(0.8)
-        n_imp = self.read_layer(node, 2)
+        n_imp = self.read_layer(node, 3)
         self.assertGreater(float(n_imp.std(axis=0).max()), 0.02)
 
         # 2. Substance Baked Lighting with diffuse=0 and specular=0 preserves Base Color
@@ -951,9 +963,9 @@ class StylizationTest(unittest.TestCase):
     def test_non_metals_stay_non_metal(self):
         node = self.make(wired=False)
         node.parm("metallic_variation").set(1.0)
-        self.assertEqual(float(self.read_layer(node, 4).max()), 0.0)
+        self.assertEqual(float(self.read_layer(node, 1).max()), 0.0)
         node.setInput(st.METALNESS_INPUT, self.make_map("float", "0.5f"))
-        self.assertGreater(float(self.read_layer(node, 4).std()), 0.005)
+        self.assertGreater(float(self.read_layer(node, 1).std()), 0.005)
 
     def test_one_color_gradient_starts_at_the_bottom(self):
         node = self.make(wired=False)
@@ -1062,7 +1074,7 @@ class StylizationTest(unittest.TestCase):
         node.parm("stroke_nrm_custom").set(1)
         node.parm("stroke_nrm_blend").set("replace")
         node.parm("stroke_relief").set(0.5)
-        out = self.read_layer(node, 2)
+        out = self.read_layer(node, 3)
         node.parm("display_helper").set("strokes")
         alpha = self.read_layer(node, 0)[:, 0]
         base = self.read_layer(bumps, 0)
@@ -1080,16 +1092,16 @@ class StylizationTest(unittest.TestCase):
             change = []
             for value in (0.5, 1.0):
                 node.parm(name).set(value)
-                normal = self.read_layer(node, 2) - numpy.array([0.5, 0.5, 1.0])
+                normal = self.read_layer(node, 3) - numpy.array([0.5, 0.5, 1.0])
                 change.append(float(numpy.abs(normal).mean()))
             self.assertAlmostEqual(change[0] / change[1], 0.5, delta=0.08, msg=name)
 
     def test_impasto_keeps_base_normal_detail(self):
         node = self.make_flat_strokes(normal=self.make_map("float3", self.BUMPS))
         node.parm("stroke_relief").set(0.0)
-        before = float(self.read_layer(node, 2)[:, :2].std())
+        before = float(self.read_layer(node, 3)[:, :2].std())
         node.parm("impasto_strength").set(0.5)
-        self.assertGreater(float(self.read_layer(node, 2)[:, :2].std()), 0.98 * before)
+        self.assertGreater(float(self.read_layer(node, 3)[:, :2].std()), 0.98 * before)
 
     def test_breakup_ignored_without_strokes(self):
         for off in ("brush_strokes", "strokes_amount"):
@@ -1188,6 +1200,79 @@ class StylizationTest(unittest.TestCase):
             node.parm(name).set(value)
             node.updateParmStates()
             self.assertEqual(node.parm(target).isDisabled(), disabled, f"{name}={value}: {target}")
+
+    def test_all_folders_are_collapsible(self):
+        node = self.make(wired=False)
+        folders = []
+
+        def collect(entries):
+            for entry in entries:
+                if entry.type() == hou.parmTemplateType.Folder:
+                    folders.append(entry)
+                    collect(entry.parmTemplates())
+
+        collect(node.parmTemplateGroup().entries())
+        self.assertGreaterEqual(len(folders), 10)
+        for folder in folders:
+            self.assertEqual(
+                folder.folderType(),
+                hou.folderType.Collapsible,
+                f"Folder {folder.name()!r} is {folder.folderType()}",
+            )
+
+    def test_exposed_brush_parms_wire_and_hide_procedural_only(self):
+        node = self.make()
+        node.parm("brush_source").set("texture")
+        node.updateParmStates()
+        self.assertTrue(node.parm("brush_roughness_edge").isHidden())
+        self.assertTrue(node.parm("brush_padding").isHidden())
+        self.assertFalse(node.parm("brush_hardness").isHidden())
+        self.assertFalse(node.parm("brush_bristle_detail").isHidden())
+        tex_out = self.read_layer(node, 0)
+
+        node.parm("brush_hardness").set(0.95)
+        hard_out = self.read_layer(node, 0)
+        self.assertGreater(float(numpy.abs(hard_out - tex_out).mean()), 1e-4)
+
+        node.parm("brush_hardness").set(0.5)
+        node.parm("brush_source").set("procedural")
+        node.updateParmStates()
+        self.assertFalse(node.parm("brush_roughness_edge").isHidden())
+        self.assertFalse(node.parm("brush_padding").isHidden())
+        proc_out = self.read_layer(node, 0)
+        self.assertGreater(float(numpy.abs(proc_out - tex_out).mean()), 1e-3)
+
+    def test_helper_maps_exposed_as_output_ports(self):
+        node = self.make()
+        node.parm("grunge_variation").set(26)
+        labels = node.outputLabels()
+        expected = (
+            "basecolor", "metalness", "roughness", "normal", "height", "ao",
+            "strokes_mask", "strokes_ws", "strokes_pos",
+            "grunge_mask", "gradient_mask", "baked_lighting",
+            "edges_mask", "cavities_mask",
+        )
+        self.assertEqual(labels, expected)
+
+        node.cook(force=True)
+        self.assertEqual(node.errors(), ())
+        # Check channel counts and finite non-constant data on every helper output
+        expected_ch = {
+            6: 1,   # strokes_mask
+            7: 3,   # strokes_ws
+            8: 3,   # strokes_pos
+            9: 1,   # grunge_mask
+            10: 1,  # gradient_mask
+            11: 3,  # baked_lighting
+            12: 1,  # edges_mask
+            13: 1,  # cavities_mask
+        }
+        for idx, ch in expected_ch.items():
+            lay = node.layer(idx)
+            self.assertEqual(lay.channelCount(), ch, f"output {labels[idx]} channels")
+            arr = numpy.frombuffer(lay.allBufferElements(), dtype=numpy.float32)
+            self.assertTrue(numpy.isfinite(arr).all(), labels[idx])
+            self.assertGreater(float(arr.std()), 1e-3, f"output {labels[idx]} is flat")
 
 
 if __name__ == "__main__":
