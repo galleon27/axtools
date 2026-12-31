@@ -264,6 +264,15 @@ static inline int ax_stroke_reach(float aspect, float scale_rand)
     return clamp((int)ceil(1.15f * sqrt(rx * rx + ry * ry) - 0.15f), 1, 6);
 }
 
+// 2D non-uniform cell search reach for independent (sx, sy) stroke sizes.
+static inline int ax_stroke_reach_2d(float sx, float sy, float scale_rand)
+{
+    float sc = 0.88f * mix(1.0f, 1.25f, clamp(scale_rand, 0.0f, 1.0f));
+    float rx = max(sc * clamp(sx, 0.1f, 4.0f), 0.15f);
+    float ry = max(sc * clamp(sy, 0.1f, 4.0f), 0.15f);
+    return clamp((int)ceil(1.15f * sqrt(rx * rx + ry * ry) - 0.15f), 1, 6);
+}
+
 // Evaluates two staggered overlapping stroke strata in a 2D plane so strokes
 // cover organically with no visible cell boundaries.
 static inline AxStrokeField ax_stroke_plane(float2 p, float base_angle,
@@ -371,19 +380,39 @@ static inline float3 ax_rnm_blend(float3 n_base, float3 n_detail)
     return len > 1e-5f ? r / len : (float3)(0.0f, 0.0f, 1.0f);
 }
 
-// Normal blending mode selector: 0 = RNM, 1 = Combine (Whiteout), 2 = Replace.
-static inline float3 ax_normal_blend(float3 n_base, float3 n_detail, int mode)
+// Alpha-aware normal blending selector:
+//   0 = Reoriented (RNM), 1 = Weighted Average, 2 = Alpha Blend,
+//   3 = Combine (Whiteout), 4 = Replace.
+static inline float3 ax_normal_blend_alpha(float3 n_base, float3 n_detail, float alpha, int mode)
 {
-    if (mode == 2) {
-        float l = length(n_detail);
-        return l > 1e-5f ? n_detail / l : (float3)(0.0f, 0.0f, 1.0f);
-    }
-    if (mode == 1) {
-        float3 r = (float3)(n_base.x + n_detail.x, n_base.y + n_detail.y, n_base.z * n_detail.z);
+    float a = clamp(alpha, 0.0f, 1.0f);
+    if (mode == 3) {
+        float3 d = normalize(mix((float3)(0.0f, 0.0f, 1.0f), n_detail, a));
+        float3 r = (float3)(n_base.x + d.x, n_base.y + d.y, n_base.z * d.z);
         float l = length(r);
         return l > 1e-5f ? r / l : (float3)(0.0f, 0.0f, 1.0f);
     }
-    return ax_rnm_blend(n_base, n_detail);
+    if (mode == 2 || mode == 4) {
+        // Overwrite the base normal by alpha. Replace differs only in what the caller
+        // passes: stroke coverage alone, instead of coverage * Normal Variation.
+        float3 r = mix(n_base, n_detail, a);
+        float l = length(r);
+        return l > 1e-5f ? r / l : (float3)(0.0f, 0.0f, 1.0f);
+    }
+    if (mode == 1) {
+        // Weighted Average: proportional blend between base normal and stroke normal.
+        float3 r = mix(n_base, n_detail, 0.5f * a);
+        float l = length(r);
+        return l > 1e-5f ? r / l : (float3)(0.0f, 0.0f, 1.0f);
+    }
+    float3 d = normalize(mix((float3)(0.0f, 0.0f, 1.0f), n_detail, a));
+    return ax_rnm_blend(n_base, d);
+}
+
+// Backwards-compatible wrapper for 3-arg callers.
+static inline float3 ax_normal_blend(float3 n_base, float3 n_detail, int mode)
+{
+    return ax_normal_blend_alpha(n_base, n_detail, 1.0f, mode);
 }
 
 // --- 3D Procedural Grunge Patterns (Colorize) --------------------------------
