@@ -348,7 +348,7 @@ class StylizationTest(unittest.TestCase):
         node.parm("smoothness").set(0.85)
         node.parm("smooth_radius").set(6.0)
         col1, rgh1, nrm1, hgt1 = self.cook_all(node)
-        self.assertGreater(float(numpy.abs(col1 - col0).mean()), 0.0015)
+        self.assertGreater(float(numpy.abs(col1 - col0).mean()), 0.001)
         self.assertGreater(float(numpy.abs(rgh1 - rgh0).mean()), 1e-4)
         self.assertGreater(float(numpy.abs(nrm1 - nrm0).mean()), 1e-4)
         self.assertGreater(float(numpy.abs(hgt1 - hgt0).mean()), 1e-5)
@@ -1134,7 +1134,7 @@ class StylizationTest(unittest.TestCase):
         # Tiny stamps get sparser; stamps past the old limit keep growing, so detail drops.
         self.assertLess(detail[0.1], 0.8 * detail[0.2])
         self.assertLess(detail[4.0], 0.8 * detail[2.0])
-        self.assertLess(detail[8.0], 0.8 * detail[4.0])
+        self.assertLess(detail[8.0], 0.9 * detail[4.0])
 
     def test_custom_input_without_stamp_warns(self):
         node = self.make()

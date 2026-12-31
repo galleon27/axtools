@@ -167,6 +167,7 @@ class BrushesTest(unittest.TestCase):
         h_hi = _read_layer(n, 1)
         self.assertGreater(float(numpy.abs(h_hi - h_lo).mean()), 0.002)
 
+        n.parm("source").set("procedural")
         n.parm("roughness_edge").set(0.0)
         r_lo = _read_layer(n, 0)
         n.parm("roughness_edge").set(1.0)
@@ -213,6 +214,48 @@ class BrushesTest(unittest.TestCase):
         n.updateParmStates()
         self.assertTrue(n.parm("resx").isDisabled())
         self.assertTrue(n.parm("resy").isDisabled())
+
+    def test_procedural_only_parms_hidden_for_scanned_source(self):
+        n = self._make_node(64)
+        proc_only = ("seed", "roughness_edge", "padding")
+        shared = ("hardness", "bristle_detail", "rotation", "flip_x", "flip_y")
+
+        n.parm("source").set("texture")
+        n.updateParmStates()
+        for p in proc_only:
+            self.assertTrue(n.parm(p).isHidden(), f"{p} should be hidden for scanned source")
+        for p in shared:
+            self.assertFalse(n.parm(p).isHidden(), f"{p} should stay visible for scanned source")
+
+        n.parm("source").set("procedural")
+        n.updateParmStates()
+        for p in proc_only + shared:
+            self.assertFalse(n.parm(p).isHidden(), f"{p} should be visible for procedural source")
+
+    def test_scanned_2k_atlases_and_procedural_source_differ(self):
+        n = self._make_node(128)
+        n.parm("mode").set("multiple")
+        n.parm("atlas_layout").set("atlas_2x2")
+        for fam in ("knife", "strokes", "clouds", "spots"):
+            with self.subTest(mode="multiple", family=fam):
+                n.parm("multiple_select").set(fam)
+                n.parm("source").set("texture")
+                tex = _read_layer(n, 0)
+                n.parm("source").set("procedural")
+                proc = _read_layer(n, 0)
+                self.assertGreater(float(tex.max()), 0.5)
+                self.assertGreater(float(numpy.abs(tex - proc).mean()), 0.01)
+
+        n.parm("mode").set("single")
+        for token in ("stain", "tornado", "oil", "straight_waves"):
+            with self.subTest(mode="single", brush=token):
+                n.parm("single_select").set(token)
+                n.parm("source").set("texture")
+                tex = _read_layer(n, 0)
+                n.parm("source").set("procedural")
+                proc = _read_layer(n, 0)
+                self.assertGreater(float(tex.max()), 0.5)
+                self.assertGreater(float(numpy.abs(tex - proc).mean()), 0.01)
 
 
 if __name__ == "__main__":
