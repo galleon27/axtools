@@ -267,7 +267,7 @@ static inline int ax_stroke_reach(float aspect, float scale_rand)
 // 2D non-uniform cell search reach for independent (sx, sy) stroke sizes.
 static inline int ax_stroke_reach_2d(float sx, float sy, float scale_rand)
 {
-    float sc = 0.88f * mix(1.0f, 1.25f, clamp(scale_rand, 0.0f, 1.0f));
+    float sc = 1.10f * mix(1.0f, 1.25f, clamp(scale_rand, 0.0f, 1.0f));
     float rx = max(sc * clamp(sx, 0.1f, 4.0f), 0.15f);
     float ry = max(sc * clamp(sy, 0.1f, 4.0f), 0.15f);
     return clamp((int)ceil(1.15f * sqrt(rx * rx + ry * ry) - 0.15f), 1, 6);
