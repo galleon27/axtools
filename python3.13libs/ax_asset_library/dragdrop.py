@@ -42,28 +42,15 @@ def read_payload(source):
     return payload
 
 
-def network_position(editor, position):
-    """Drop position in network units, clamped to what the editor shows.
+NODE_HALF_SIZE = (0.5, 0.15)    # network units; a node's position is its lower left corner
 
-    The position passed to a drop handler is not documented for the network editor; it is
-    most likely pane pixels, so try posFromScreen first and fall back to network units."""
-    try:
-        p = hou.Vector2(position[0], position[1])
-    except Exception:
-        return editor.visibleBounds().center()
-    candidates = [p]
-    try:
-        candidates.insert(0, editor.posFromScreen(p))
-    except Exception:
-        pass
-    bounds = editor.visibleBounds()
-    for candidate in candidates:
-        try:
-            if bounds.contains(candidate):
-                return candidate
-        except Exception:
-            continue
-    return bounds.center()
+
+def network_position(editor):
+    """Node position, in network units, that centers a node under the mouse.
+
+    The position Houdini passes to a drop handler has no documented coordinate system, so
+    ask the editor for the cursor instead."""
+    return editor.cursorPosition() - hou.Vector2(*NODE_HALF_SIZE)
 
 
 _PANELS = weakref.WeakSet()  # every open Asset Library panel; closed ones are removed
@@ -109,8 +96,7 @@ class AssetDropHandler:
         panel = find_panel(payload)
         if panel is None:
             return False
-        return panel.import_dropped(payload["keys"], pane,
-                                    network_position(pane, position), None)
+        return panel.import_dropped(payload["keys"], pane, network_position(pane), None)
 
 
 def register(panel):

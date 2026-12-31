@@ -164,7 +164,38 @@ class ImportContextTests(unittest.TestCase):
         matnet = self._matnet()
         with self.assertRaises(importers.AssetImportError) as caught:
             importers.import_records([self.geometry], self.settings, target=(None, matnet))
-        self.assertIn("SOP, OBJ or LOP", str(caught.exception))
+        self.assertIn("SOP, OBJ, LOP or Copernicus", str(caught.exception))
+
+    def _copnet(self):
+        return hou.node("/obj").createNode("geo", "cop_host").createNode("copnet")
+
+    def test_geometry_into_copernicus(self):
+        copnet = self._copnet()
+        nodes, warnings = importers.import_records(
+            [self.geometry], self.settings, target=(None, copnet),
+            position=hou.Vector2(4, 2))
+        self.assertFalse(warnings)
+        cop = nodes[0]
+        self.assertEqual(cop.type().name(), "sopimport")
+        self.assertEqual(cop.parm("usesoppath").eval(), 0)
+        self.assertEqual([c.type().name() for c in cop.children()], ["file"])
+        cop.cook(force=True)
+        self.assertEqual(len(cop.geometry(0).points()), 8)
+
+    def test_image_into_copernicus(self):
+        path = os.path.join(self.tmp.name, "src", "Brick_Albedo.png")
+        image = library.AssetRecord(name="Brick", type="image", source_kind="library", current=1,
+                                    root=self.settings.roots()[0]["path"])
+        copnet = self._copnet()
+        self.assertFalse(importers.needs_renderer([image], copnet))
+        with mock.patch.object(library.AssetRecord, "files_for",
+                               return_value={"image": path}):
+            nodes, warnings = importers.import_records(
+                [image], self.settings, target=(None, copnet))
+        self.assertFalse(warnings)
+        self.assertEqual(nodes[0].type().name(), "file")
+        self.assertTrue(nodes[0].parm("filename").eval().endswith("Brick_Albedo.png"))
+        self.assertGreater(nodes[0].parm("aovs").eval(), 0)
 
     def _locked_hda_sop(self):
         """A SOP-level HDA in the temp dir with its contents locked: the network editor
