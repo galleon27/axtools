@@ -1196,6 +1196,14 @@ class StylizationTest(unittest.TestCase):
             ("ec_mode", "edges", "cavity_spread", True),
             ("lighting_blend_mode", "overlay", "shadow_colorr", True),
             ("lighting_blend_mode", "lit", "shadow_colorr", False),
+            ("colorize_color_opacity", 0.0, "colorize_colorr", True),
+            ("colorize_color_opacity", 0.5, "colorize_colorr", False),
+            ("lighting_blend_mode", "substance", "sky_colorr", True),
+            ("lighting_blend_mode", "substance", "ground_colorr", True),
+            ("lighting_blend_mode", "substance", "ambient_intensity", True),
+            ("lighting_blend_mode", "lit", "sky_colorr", False),
+            ("lighting_blend_mode", "lit", "ground_colorr", False),
+            ("lighting_blend_mode", "lit", "ambient_intensity", False),
         ):
             node.parm(name).set(value)
             node.updateParmStates()
@@ -1273,6 +1281,109 @@ class StylizationTest(unittest.TestCase):
             arr = numpy.frombuffer(lay.allBufferElements(), dtype=numpy.float32)
             self.assertTrue(numpy.isfinite(arr).all(), labels[idx])
             self.assertGreater(float(arr.std()), 1e-3, f"output {labels[idx]} is flat")
+
+    def test_helper_outputs_zeroed_off_mesh(self):
+        node = self.make(wired=False, with_mesh=True)
+        node.parm("grunge_variation").set(26)
+        node.cook(force=True)
+        self.assertEqual(node.errors(), ())
+
+        on_mesh = self.read_inner(node, "mesh_mask")[..., 0].reshape(-1) > 0.5
+        self.assertTrue(on_mesh.any() and not on_mesh.all())
+        labels = node.outputLabels()
+        for idx in range(6, 14):
+            lay = node.layer(idx)
+            arr = numpy.frombuffer(lay.allBufferElements(), dtype=numpy.float32).reshape(
+                -1, lay.channelCount()
+            )
+            off = arr[~on_mesh]
+            self.assertTrue(numpy.isfinite(off).all(), labels[idx])
+            target = 0.5 if idx == 7 else 0.0
+            numpy.testing.assert_allclose(off, target, atol=1e-5, err_msg=labels[idx])
+
+    def test_uv_fallback_z_up_gradient_matches_y_up(self):
+        node = self.make(wired=False)
+        node.parm("display_helper").set("gradient")
+
+        for rot_v, rot_h in ((0.0, 0.0), (90.0, 90.0)):
+            node.parm("grad_rot_v").set(rot_v)
+            node.parm("grad_rot_h").set(rot_h)
+            node.parm("up_axis").set("y")
+            gy = self.read_layer(node, 0)[..., 0]
+            node.parm("up_axis").set("z")
+            gz = self.read_layer(node, 0)[..., 0]
+            self.assertGreater(float(gz.std()), 0.2)
+            numpy.testing.assert_allclose(gz, gy, atol=1e-5)
+
+    def test_edges_cavities_spread_and_helpers_when_inactive(self):
+        node = self.make()
+        node.parm("edge_spread").set(1.0)
+        node.parm("cavity_spread").set(1.0)
+
+        node.parm("edges_cavities").set(0.5)
+        edges_on = numpy.frombuffer(node.layer(12).allBufferElements(), dtype=numpy.float32).copy()
+        cavs_on = numpy.frombuffer(node.layer(13).allBufferElements(), dtype=numpy.float32).copy()
+
+        node.parm("edges_cavities").set(0.0)
+        edges_off = numpy.frombuffer(node.layer(12).allBufferElements(), dtype=numpy.float32).copy()
+        cavs_off = numpy.frombuffer(node.layer(13).allBufferElements(), dtype=numpy.float32).copy()
+
+        numpy.testing.assert_allclose(edges_off, edges_on, atol=1e-5)
+        numpy.testing.assert_allclose(cavs_off, cavs_on, atol=1e-5)
+
+        node.parm("ec_mode").set("none")
+        for helper in ("edges", "cavities"):
+            node.parm("display_helper").set(helper)
+            preview = self.read_layer(node, 0)
+            self.assertGreater(float(preview.max()), 0.1, helper)
+
+    def test_fit_position_float16_large_coordinates(self):
+        pos16 = self.make_map("float3", "(float3)(40000.0f + u.x * 100.0f, 40000.0f + u.y * 200.0f, 40000.0f)")
+        pos16.parm("output1_precision").set("16")
+        self.assertEqual(pos16.layer(0).storageType(), hou.imageLayerStorageType.Float16)
+
+        node = self.make(wired=False)
+        node.setInput(st.POSITION_INPUT, pos16)
+        self.assertTrue(st.fit_position(node))
+        center = node.parmTuple("obj_center").eval()
+        self.assertTrue(numpy.isfinite(center).all(), center)
+        self.assertAlmostEqual(center[0], 40050.0, delta=35.0)
+        self.assertAlmostEqual(center[1], 40100.0, delta=35.0)
+        self.assertGreater(node.parm("obj_size").eval(), 150.0)
+
+    def test_no_stale_expressions_on_inactive_opencl_bindings(self):
+        node = self.make(wired=False)
+        all_suffixes = (
+            "intval", "fval",
+            "v2val1", "v2val2",
+            "v3val1", "v3val2", "v3val3",
+            "v4val1", "v4val2", "v4val3", "v4val4",
+        )
+        active_for_type = {
+            "int": ("intval",),
+            "float": ("fval",),
+            "float2": ("v2val1", "v2val2"),
+            "float3": ("v3val1", "v3val2", "v3val3"),
+            "float4": ("v4val1", "v4val2", "v4val3", "v4val4"),
+        }
+        for child in node.children():
+            if child.type().name() != "opencl":
+                continue
+            nb = child.parm("bindings").eval()
+            for i in range(1, nb + 1):
+                btype = child.parm(f"bindings{i}_type").evalAsString()
+                active = active_for_type.get(btype, ())
+                for suf in all_suffixes:
+                    if suf in active:
+                        continue
+                    p = child.parm(f"bindings{i}_{suf}")
+                    if p is None:
+                        continue
+                    with self.assertRaises(
+                        hou.OperationFailed,
+                        msg=f"{child.name()}.bindings{i}_{suf} (type={btype}) has stale expression",
+                    ):
+                        p.expression()
 
 
 if __name__ == "__main__":
