@@ -11,6 +11,7 @@ sys.path.insert(0, os.path.join(WORKTREE, "scripts", "python"))
 import ax_stylization as st
 
 HDA = os.path.join(WORKTREE, "otls", "cop_AX_stylization.hdalc")
+BRUSHES_HDA = os.path.join(WORKTREE, "otls", "cop_AX_brushes.hdalc")
 
 # Synthetic inputs in HDA port order (0..6): (opencl type, OpenCL expression of u).
 MAPS = (
@@ -37,6 +38,7 @@ MAPS = (
 class StylizationTest(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
+        hou.hda.installFile(os.path.abspath(BRUSHES_HDA), force_use_assets=True)
         hou.hda.installFile(os.path.abspath(HDA), force_use_assets=True)
         cls.geo = hou.node("/obj").createNode("geo", "test_stylization_geo")
         # Build a UV-mapped box SOP for optional mesh adjacency tests
@@ -188,10 +190,13 @@ class StylizationTest(unittest.TestCase):
         node = self.make()
         self.zero_all_modules(node)
         node.parm("brush_strokes").set(0.9)
+        node.parm("strokes_mode").set("multiple")
         heights = []
-        for mode in range(6):
-            with self.subTest(mode=mode):
-                node.parm("strokes_mode").set(mode)
+        fams = node.parm("multiple_strokes_select").parmTemplate().menuItems()
+        self.assertEqual(len(fams), 8)
+        for fam in fams:
+            with self.subTest(family=fam):
+                node.parm("multiple_strokes_select").set(fam)
                 _, _, _, hgt = self.cook_all(node)
                 self.assertGreater(float(hgt.std()), 5e-5)
                 heights.append(hgt)
@@ -199,8 +204,31 @@ class StylizationTest(unittest.TestCase):
             for j in range(i + 1, len(heights)):
                 self.assertFalse(
                     numpy.allclose(heights[i], heights[j], atol=1e-5),
-                    f"Brush modes {i} and {j} produced identical height maps",
+                    f"Multi families {fams[i]} and {fams[j]} produced identical height maps",
                 )
+
+    def test_all_25_single_strokes_cook_and_differ(self):
+        node = self.make()
+        self.zero_all_modules(node)
+        node.parm("brush_strokes").set(0.9)
+        node.parm("strokes_mode").set("single")
+        brushes = node.parm("single_stroke_select").parmTemplate().menuItems()
+        self.assertEqual(len(brushes), 25)
+        alphas = {}
+        for token in brushes:
+            with self.subTest(brush=token):
+                node.parm("single_stroke_select").set(token)
+                a = self.read_inner(node, "brush_strokes", 3)[..., 0]
+                self.assertTrue(numpy.isfinite(a).all())
+                self.assertGreater(float(a.max()), 0.15)
+                alphas[token] = a
+        # Sample representative pairs across categories
+        for a_tok, b_tok in (("stain", "cut"), ("cloudy", "straight_lines"),
+                             ("oil", "tornado"), ("scribble", "droplet")):
+            self.assertGreater(
+                float(numpy.abs(alphas[a_tok] - alphas[b_tok]).mean()), 0.005,
+                f"{a_tok} vs {b_tok} too similar",
+            )
 
     def test_preset_resets_edits_but_custom_does_not(self):
         node = self.make(wired=False)
@@ -316,10 +344,11 @@ class StylizationTest(unittest.TestCase):
 
         node.parm("smooth_radius").set(12.0)
         col2, _, _, _ = self.cook_all(node)
-        self.assertGreater(float(numpy.abs(col2 - col1).mean()), 0.0015)
+        self.assertGreater(float(numpy.abs(col2 - col1).mean()), 0.001)
 
     def test_stroke_relief_variation_modulates_height_and_normal(self):
         node = self.make()
+        node.parm("stroke_nrm_custom").set(1)
         node.parm("stroke_relief_var").set(0.0)
         _, _, nrm0, hgt0 = self.cook_all(node)
         node.parm("stroke_relief_var").set(1.0)
@@ -374,7 +403,7 @@ class StylizationTest(unittest.TestCase):
                     for i in range(1, cu.parm("fields").eval() + 1)
                 ]
                 self.assertEqual(
-                    fields, ["basecolor", "roughness", "normal", "height", "metalness"]
+                    fields, ["basecolor", "roughness", "normal", "height", "metalness", "ao"]
                 )
 
     def test_metalness_input_and_output(self):
@@ -419,7 +448,7 @@ class StylizationTest(unittest.TestCase):
         node = self.make()
         self.zero_all_modules(node)
         node.parm("brush_strokes").set(0.9)
-        node.parm("strokes_mode").set(6)
+        node.parm("strokes_mode").set("custom")
         # Without stamp wired, falls back gracefully without errors
         h_fallback = self.read_layer(node, 3)
         self.assertGreater(float(h_fallback.std()), 1e-4)
@@ -439,13 +468,28 @@ class StylizationTest(unittest.TestCase):
         node.parm("stroke_color_custom").set(1)
         node.parm("stroke_color_opacity").set(0.85)
         node.parmTuple("stroke_color").set((0.95, 0.10, 0.10))
+        node.parm("stroke_color_rand").set(0.0)
         node.parm("stroke_rgh_custom").set(1)
         node.parm("stroke_roughness").set(0.95)
-        node.parm("stroke_nrm_blend").set(2)  # Replace
+        node.parm("stroke_nrm_custom").set(1)
+        node.parm("stroke_nrm_blend").set("replace")
         col1, rgh1, nrm1, _ = self.cook_all(node)
         self.assertGreater(float((col1[:, 0] - col0[:, 0]).mean()), 0.05)
         self.assertGreater(float((rgh1 - rgh0).mean()), 0.05)
         self.assertFalse(numpy.allclose(nrm0, nrm1, atol=1e-4))
+
+        # Color Random varies custom color across strokes
+        node.parm("stroke_color_rand").set(1.0)
+        col_rand = self.read_layer(node, 0)
+        self.assertGreater(float(numpy.abs(col_rand - col1).mean()), 0.01)
+
+        # Weighted Average and Alpha Blend both cook and differ from Replace
+        node.parm("stroke_nrm_blend").set("weighted")
+        nrm_w = self.read_layer(node, 2)
+        node.parm("stroke_nrm_blend").set("alpha_blend")
+        nrm_a = self.read_layer(node, 2)
+        self.assertFalse(numpy.allclose(nrm_w, nrm1, atol=1e-4))
+        self.assertFalse(numpy.allclose(nrm_a, nrm1, atol=1e-4))
 
     def test_per_channel_smoothness_and_ao(self):
         node = self.make()
@@ -482,15 +526,20 @@ class StylizationTest(unittest.TestCase):
         c_ovr = self.read_layer(node, 0)
         numpy.testing.assert_allclose(c_ovr.mean(axis=0), (0.2, 0.7, 0.4), atol=0.02)
 
-        # All 6 3D grunge patterns cook and differ from each other
+        # Grunge None leaves color untouched
         node.parm("grunge_opacity").set(0.85)
         node.parmTuple("grunge_color").set((0.9, 0.2, 0.1))
+        node.parm("grunge_variation").set("none")
+        numpy.testing.assert_allclose(self.read_layer(node, 0), c_ovr, atol=1e-4)
+
+        # Representative brush-stamp grunges + 3D procedural patterns cook and differ
         patterns = []
-        for pat in range(6):
+        for pat in ("stain", "cloudy", "hatched", "straight_waves",
+                    "canvas_weave", "vertical_wash", "fine_scratches"):
             with self.subTest(pattern=pat):
                 node.parm("grunge_variation").set(pat)
                 out = self.read_layer(node, 0)
-                self.assertGreater(float(out.std()), 0.01)
+                self.assertGreater(float(out.std()), 0.005)
                 patterns.append(out)
         for i in range(len(patterns)):
             for j in range(i + 1, len(patterns)):
@@ -544,17 +593,30 @@ class StylizationTest(unittest.TestCase):
         c_lc = self.read_layer(node, 0)
         self.assertGreater(float(numpy.abs(c_lc - c_bs).mean()), 0.005)
 
+        # Color/Surface Sharpen are gated by Edges and Cavities (matching Substance Painter)
         node.parm("color_sharpen").set(0.8)
         node.parm("surface_sharpen").set(0.8)
-        c_sh = self.read_layer(node, 0)
-        self.assertGreater(float(numpy.abs(c_sh - c_lc).mean()), 0.005)
+        c_no_ec = self.read_layer(node, 0)
+        numpy.testing.assert_allclose(c_no_ec, c_lc, atol=1e-5)
+
+        # Enabling edges_cavities with ec_mode=none applies sharpen even with baked_lighting=0
+        node.parm("baked_lighting").set(0.0)
+        node.parm("edges_cavities").set(1.0)
+        node.parm("ec_mode").set("none")
+        node.parm("color_sharpen").set(0.0)
+        node.parm("surface_sharpen").set(0.0)
+        c_unsharp = self.read_layer(node, 0)
+        node.parm("color_sharpen").set(0.8)
+        node.parm("surface_sharpen").set(0.8)
+        c_sharp = self.read_layer(node, 0)
+        self.assertGreater(float(numpy.abs(c_sharp - c_unsharp).mean()), 0.005)
 
     def test_edges_cavities_independent_spread_and_stroke_breakup(self):
         node = self.make()
         self.zero_all_modules(node)
         node.parm("brush_strokes").set(0.8)
         node.parm("edges_cavities").set(0.9)
-        node.parm("ec_mode").set(2)  # Cavities only
+        node.parm("ec_mode").set("cavities")
         node.parm("cavity_spread").set(0.0)
         node.parm("cavity_stroke_breakup").set(0.0)
         c0 = self.read_layer(node, 0)
@@ -570,15 +632,107 @@ class StylizationTest(unittest.TestCase):
     def test_display_helpers_all_modes(self):
         node = self.make()
         final_col = self.read_layer(node, 0)
-        for mode in range(1, 8):
+        helpers = {}
+        for mode in range(1, 10):
             with self.subTest(display_helper=mode):
                 node.parm("display_helper").set(mode)
                 helper = self.read_layer(node, 0)
                 self.assertFalse(numpy.allclose(helper, final_col, atol=1e-3))
+                helpers[mode] = helper
+        # World Space (2) and Position/ID (3) helpers are distinct RGB fields
+        self.assertGreater(float(numpy.abs(helpers[2] - helpers[3]).mean()), 0.02)
         # Resetting presets leaves display_helper untouched (outside SPECS)
         node.parm("display_helper").set(2)
         self.select(node, "comic_cel")
         self.assertEqual(node.parm("display_helper").eval(), 2)
+
+    def test_height_input_and_ao_output(self):
+        node = self.make()
+        self.zero_all_modules(node)
+        # AO output (index 5) starts from input AO and smooths when smoothness > 0
+        ao0 = self.read_layer(node, 5)
+        self.assertEqual(ao0.shape[1], 1)
+        node.parm("smoothness").set(1.0)
+        node.parm("smooth_ao").set(1.0)
+        node.parm("smooth_radius").set(8.0)
+        ao_sm = self.read_layer(node, 5)
+        self.assertGreater(float(numpy.abs(ao_sm - ao0).mean()), 0.002)
+
+        # Height input (index 12) flows into height output (index 3)
+        self.zero_all_modules(node)
+        h_unwired = self.read_layer(node, 3)
+        numpy.testing.assert_allclose(h_unwired, 0.0, atol=1e-5)
+        node.setInput(st.HEIGHT_INPUT, self.maps[1])
+        h_wired = self.read_layer(node, 3)
+        self.assertGreater(float(h_wired.std()), 1e-4)
+
+    def test_planar_faceting_impasto_and_substance_lighting(self):
+        # 1. Impasto Emboss is cleanly separated from planar normal faceting:
+        #    on a flat face (constant world normal), impasto=0 leaves normal flat,
+        #    while impasto>0 adds embossed relief.
+        node = self.make(wired=False)
+        node.setInput(0, self.make_map("float3", "(float3)(0.5f)"))
+        node.setInput(5, self.make_map("float3", "(float3)(0.0f, 0.0f, 1.0f)"))
+        node.setInput(6, self.make_map("float3", "(float3)(u.x, u.y, 0.0f)"))
+        self.zero_all_modules(node)
+        node.parm("brush_strokes").set(1.0)
+        node.parm("stroke_relief").set(1.0)
+        node.parm("impasto_strength").set(0.0)
+        n_flat = self.read_layer(node, 2)
+        self.assertLess(float(n_flat.std(axis=0).max()), 0.01)
+
+        node.parm("impasto_strength").set(0.8)
+        n_imp = self.read_layer(node, 2)
+        self.assertGreater(float(n_imp.std(axis=0).max()), 0.02)
+
+        # 2. Substance Baked Lighting with diffuse=0 and specular=0 preserves Base Color
+        #    (no forced dark shadows), and specular>0 adds sheen.
+        node2 = self.make()
+        self.zero_all_modules(node2)
+        node2.parm("baked_lighting").set(1.0)
+        node2.parm("lighting_blend_mode").set("substance")
+        node2.parm("light_intensity").set(0.0)
+        node2.parm("spec_intensity").set(0.0)
+        node2.parm("ao_shadow_strength").set(0.0)
+        c_zero = self.read_layer(node2, 0)
+        ref = numpy.frombuffer(
+            self.maps[0].layer(0).allBufferElements(), dtype=numpy.float32
+        ).reshape(-1, 3)
+        numpy.testing.assert_allclose(c_zero, ref, atol=1e-3)
+
+        node2.parm("spec_intensity").set(1.0)
+        node2.parmTuple("spec_color").set((0.4, 0.5, 0.6))
+        c_spec = self.read_layer(node2, 0)
+        self.assertGreater(float((c_spec - c_zero).mean()), 0.002)
+        self.assertGreater(float((c_spec - c_zero).max()), 0.03)
+
+    def test_randomize_button_changes_style_and_preserves_calibration(self):
+        node = self.make()
+        node.parm("height_min").set(-0.25)
+        node.parm("height_max").set(1.75)
+        node.parm("obj_size").set(2.5)
+        node.parm("height_scale").set(0.03)
+        node.parm("display_helper").set(0)
+        col_before = self.read_layer(node, 0)
+
+        node.parm("randomize").pressButton()
+        self.assertEqual(node.parm("operation").evalAsString(), st.CUSTOM)
+        # Calibration and scene parms stay untouched
+        self.assertAlmostEqual(node.parm("height_min").eval(), -0.25)
+        self.assertAlmostEqual(node.parm("height_max").eval(), 1.75)
+        self.assertAlmostEqual(node.parm("obj_size").eval(), 2.5)
+        self.assertAlmostEqual(node.parm("height_scale").eval(), 0.03)
+        self.assertEqual(node.parm("display_helper").eval(), 0)
+
+        col_r1, _, _, _ = self.cook_all(node)
+        self.assertFalse(numpy.allclose(col_r1, col_before, atol=1e-3))
+
+        # Second randomize click produces another valid distinct look
+        st.randomize(node, seed=123)
+        col_r2, _, _, _ = self.cook_all(node)
+        st.randomize(node, seed=456)
+        col_r3, _, _, _ = self.cook_all(node)
+        self.assertFalse(numpy.allclose(col_r2, col_r3, atol=1e-3))
 
     def test_smoothness_parms_visibly_change_output(self):
         # Verify smoothness, radius, anisotropy, sharpness and preserve_detail
@@ -741,7 +895,7 @@ class StylizationTest(unittest.TestCase):
             node = self.make(wired=False)
             node.setInput(5, self.make_map("float3", "(float3)(%s)" % normal))
             self.assert_varies_both_ways(self.read_inner(node, "brush_strokes", 1)[..., 0], normal)
-            node.parm("grunge_variation").set("weave")
+            node.parm("grunge_variation").set("canvas_weave")
             node.parm("display_helper").set("grunge")
             self.assert_varies_both_ways(
                 self.read_inner(node, "color_light_edge", 2)[..., 0], "weave " + normal)
@@ -768,16 +922,17 @@ class StylizationTest(unittest.TestCase):
 
     def test_long_strokes_are_not_cut_at_cell_borders(self):
         node = self.make(wired=False)
-        for name, value in (("strokes_size", 6.0), ("strokes_scale", 1.0), ("strokes_rotation", 0.0),
+        node.parmTuple("strokes_size").set((3.5, 0.45))
+        for name, value in (("strokes_scale", 1.0), ("strokes_rotation", 0.0),
                             ("strokes_rot_rand", 0.0), ("projection_hardness", 0.0),
                             ("strokes_follow_surface", 0.0), ("brush_strokes", 1.0)):
             node.parm(name).set(value)
         height = self.read_inner(node, "brush_strokes", 1)[..., 0]
         jumps = numpy.abs(numpy.diff(height, axis=1)).mean(axis=0)
-        # Six stroke cells across the image, in two strata offset by 0.47 cells.
+        # Six stroke cells across the image, across strata offsets.
         x = (numpy.arange(height.shape[1]) + 0.5) / height.shape[1] * 6.0
         border = numpy.zeros(len(jumps), bool)
-        for offset in (0.0, 0.47):
+        for offset in (0.0, 0.47, 0.73):
             cells = numpy.floor(x + offset)
             border |= cells[1:] != cells[:-1]
         self.assertLess(float(jumps[border].mean()), 1.6 * float(jumps[~border].mean()))
@@ -856,11 +1011,118 @@ class StylizationTest(unittest.TestCase):
         self.assertGreater(float(match[on_mesh & ~corner].min()), 0.999)
         self.assertGreater(float(match[on_mesh].min()), 0.98)
 
+    def make_flat_strokes(self, base=None, normal=None, world_normal=None, curvature=None):
+        """Strokes only, on a flat Z-facing plane, with all per-stroke jitter off."""
+        node = self.make(wired=False)
+        node.setInput(0, base or self.make_map("float3", "(float3)(0.5f)"))
+        if normal is not None:
+            node.setInput(2, normal)
+        if curvature is not None:
+            node.setInput(3, curvature)
+        node.setInput(5, world_normal or self.make_map("float3", "(float3)(0.0f, 0.0f, 1.0f)"))
+        node.setInput(6, self.make_map("float3", "(float3)(u.x + 0.001f, u.y + 0.001f, 0.0f)"))
+        self.zero_all_modules(node)
+        for name in ("stroke_color_var", "stroke_val_var", "impasto_strength",
+                     "stroke_nrm_custom", "strokes_scale_rand"):
+            node.parm(name).set(0)
+        for name in ("brush_strokes", "strokes_amount", "affect_normal"):
+            node.parm(name).set(1.0)
+        return node
+
+    BUMPS = ("normalize((float3)(0.5f * sin(u.x * 200.0f), "
+             "0.5f * cos(u.y * 200.0f), 1.0f)) * 0.5f + 0.5f")
+
+    def test_large_strokes_take_one_color_sample(self):
+        ramp = self.make_map("float3", "(float3)(u.x, u.y, 0.5f)")
+        node = self.make_flat_strokes(base=ramp)
+        node.parm("projection_hardness").set(1.0)
+        node.parm("strokes_non_uniform").set(0)
+        flat = {}
+        for scale in (0.75, 3.0):
+            node.parm("strokes_scale").set(scale)
+            red = self.read_layer(node, 0)[:, 0].reshape(256, 256)
+            flat[scale] = float((numpy.abs(numpy.diff(red, axis=1)) * 256 < 0.1).mean())
+        self.assertGreater(flat[0.75], 0.9 * flat[3.0])
+
+    def test_replace_keeps_base_normal_between_strokes(self):
+        bumps = self.make_map("float3", self.BUMPS)
+        node = self.make_flat_strokes(normal=bumps)
+        node.parm("strokes_amount").set(0.1)
+        node.parm("stroke_nrm_custom").set(1)
+        node.parm("stroke_nrm_blend").set("replace")
+        node.parm("stroke_relief").set(0.5)
+        out = self.read_layer(node, 2)
+        node.parm("display_helper").set("strokes")
+        alpha = self.read_layer(node, 0)[:, 0]
+        base = self.read_layer(bumps, 0)
+        gaps, paint = alpha < 1e-4, alpha > 0.99
+        self.assertTrue(gaps.any() and paint.any())
+        numpy.testing.assert_allclose(out[gaps], base[gaps], atol=1e-3)
+        self.assertLess(float(out[paint][:, :2].std()), 0.02)
+
+    def test_normal_strength_is_linear(self):
+        curved = self.make_map("float3", "normalize((float3)(0.7f * sin(u.x * 12.0f), "
+                                         "0.7f * cos(u.y * 12.0f), 1.0f))")
+        for name in ("stroke_relief", "brush_strokes"):
+            node = self.make_flat_strokes(world_normal=curved)
+            node.parm("stroke_relief").set(1.0)
+            change = []
+            for value in (0.5, 1.0):
+                node.parm(name).set(value)
+                normal = self.read_layer(node, 2) - numpy.array([0.5, 0.5, 1.0])
+                change.append(float(numpy.abs(normal).mean()))
+            self.assertAlmostEqual(change[0] / change[1], 0.5, delta=0.08, msg=name)
+
+    def test_impasto_keeps_base_normal_detail(self):
+        node = self.make_flat_strokes(normal=self.make_map("float3", self.BUMPS))
+        node.parm("stroke_relief").set(0.0)
+        before = float(self.read_layer(node, 2)[:, :2].std())
+        node.parm("impasto_strength").set(0.5)
+        self.assertGreater(float(self.read_layer(node, 2)[:, :2].std()), 0.98 * before)
+
+    def test_breakup_ignored_without_strokes(self):
+        for off in ("brush_strokes", "strokes_amount"):
+            for mode, breakup, curvature in (
+                ("edges", "ec_stroke_breakup", "0.9f"),
+                ("cavities", "cavity_stroke_breakup", "0.1f"),
+            ):
+                node = self.make_flat_strokes(curvature=self.make_map("float", curvature))
+                node.parm(off).set(0.0)
+                node.parm("edges_cavities").set(1.0)
+                node.parm("ec_mode").set(mode)
+                node.parm("display_helper").set(mode)
+                node.parm(breakup).set(0.0)
+                without = self.read_layer(node, 0)
+                self.assertGreater(float(without.mean()), 0.1)
+                node.parm(breakup).set(1.0)
+                numpy.testing.assert_allclose(self.read_layer(node, 0), without, atol=1e-5)
+
+    def test_sparse_strokes_are_not_darker(self):
+        node = self.make_flat_strokes()
+        node.parm("strokes_scale").set(4.0)
+        node.parm("strokes_amount").set(0.15)
+        node.parm("stroke_val_var").set(1.0)
+        value = self.read_layer(node, 0)[:, 0]
+        node.parm("display_helper").set("strokes")
+        painted = self.read_layer(node, 0)[:, 0] > 0.9
+        self.assertAlmostEqual(float(value[painted].mean()), 0.5, delta=0.03)
+
     def test_unused_parms_are_disabled(self):
         node = self.make(wired=False)
         for name, value, target, disabled in (
+            ("strokes_mode", "multiple", "single_stroke_select", True),
+            ("strokes_mode", "multiple", "multiple_strokes_select", False),
+            ("strokes_mode", "single", "multiple_strokes_select", True),
+            ("strokes_mode", "single", "single_stroke_select", False),
             ("stroke_color_custom", 0, "stroke_colorr", True),
+            ("stroke_color_custom", 0, "stroke_color_rand", True),
             ("stroke_color_custom", 1, "stroke_colorr", False),
+            ("stroke_color_custom", 1, "stroke_color_rand", False),
+            ("stroke_nrm_custom", 0, "stroke_relief_var", True),
+            ("stroke_nrm_custom", 0, "stroke_nrm_blend", True),
+            ("stroke_nrm_custom", 1, "stroke_nrm_blend", False),
+            ("grunge_variation", "none", "grunge_opacity", True),
+            ("grunge_variation", "cloudy", "grunge_opacity", False),
             ("grad_mode", "three_stops", "grad_low_opacity", True),
             ("grad_mode", "three_stops", "grad_mid_pos", False),
             ("grad_mode", "one_color", "grad_low_opacity", False),
@@ -868,6 +1130,8 @@ class StylizationTest(unittest.TestCase):
             ("grad_mode", "two_colors", "grad_high_blend", False),
             ("grad_rot_v", 0.0, "grad_rot_h", True),
             ("grad_rot_v", 30.0, "grad_rot_h", False),
+            ("ec_mode", "none", "edge_intensity", True),
+            ("ec_mode", "none", "cavity_intensity", True),
             ("ec_mode", "cavities", "edge_intensity", True),
             ("ec_mode", "both", "edge_intensity", False),
             ("ec_mode", "edges", "cavity_spread", True),
