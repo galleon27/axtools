@@ -1,0 +1,12 @@
+{
+  "skills": {
+    "qt-testing": {
+      "commit": "52ad6a15ff32e11c4b4e3b7f99a3c0abb463127f",
+      "computedHash": "34f6da4d813bed767ff14d44fa064b7f4fa4f829cff7f229aeff850a8d83fa00",
+      "skillPath": ".claude/skills/qt-testing/SKILL.md",
+      "source": "talmolab/sleap",
+      "sourceType": "github"
+    }
+  },
+  "version": 2
+}
